@@ -12,10 +12,12 @@ ifeq ($(TEST_TONE),1)
 TGT_CFLAGS += -DAUDIO_TEST_TONE
 endif
 
-# `make DEEMPHASIS_US=750` adds first-order de-emphasis with that time constant
-# (750 = narrowband FM voice, 50/75 = FM broadcast). Off by default.
+# First-order de-emphasis with time constant DEEMPHASIS_US microseconds
+# (750 = narrowband FM voice, 50/75 = FM broadcast). Default 750 for the
+# pre-emphasised radio hand mic; `make DEEMPHASIS_US=0` turns it off.
 # Run `make clean` when changing it: objects do not depend on these flags.
-ifneq ($(DEEMPHASIS_US),)
+DEEMPHASIS_US ?= 750
+ifneq ($(filter-out 0,$(DEEMPHASIS_US)),)
 TGT_CFLAGS += -DAUDIO_DEEMPHASIS_US=$(DEEMPHASIS_US)
 endif
 

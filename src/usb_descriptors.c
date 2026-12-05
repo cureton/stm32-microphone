@@ -544,6 +544,8 @@ static void audio_set_interface(usbd_device *dev, uint16_t iface, uint16_t alt)
     }
 
     audio_streaming_enabled = (alt == 1);
+    /* Drop any packet left from the previous stream before (re)starting. */
+    audio_ep_flush(EP_AUDIO_IN);
     if (audio_streaming_enabled) {
         audio_priming = true;
         audio_adc_start();

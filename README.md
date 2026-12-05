@@ -24,7 +24,8 @@ mic ─► preamp ─► PB1 ─► ADC1 ──DMA──► ring buffer ─► F
 3. The interrupt handler low-pass filters, keeps every 4th sample, removes the DC offset, and pushes 16-bit samples into a FIFO.
 4. On each USB frame, the IN-completion callback sends the next packet. The ADC clock and the host's USB clock differ slightly, so the packet carries 15, 16 or 17 samples to keep the FIFO near its target level (about 4 ms of latency).
 
-Capture starts when the host opens the microphone and stops when it closes it.
+Capture starts when the host opens the microphone and stops when it closes it. Any packet still queued from the previous
+recording is flushed first, so each recording starts with a few milliseconds of silence rather than stale audio.
 
 The sample rate is set by `AUDIO_SAMPLE_RATE_HZ` in `src/usb_audio_uac1.h`; the ADC rate, filter cutoff, packet sizes and
 latency target all follow from it.

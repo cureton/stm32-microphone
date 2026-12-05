@@ -39,7 +39,8 @@ latency target all follow from it.
 | PA11 / PA12 | USB D− / D+ | USB full-speed |
 | SWDIO / SWCLK / GND | ST-Link | Flashing and debugging |
 | PC13 | On-board LED (active low) | Flickers while streaming: on while each packet is queued |
-| PA0 / PA1 | (optional) scope | Debug toggles: USB SOF / IN-complete |
+| PA0 | On-board KEY button | Push-to-talk (`PTT_BUTTON=1`, default): held = unmuted, released = muted |
+| PA2 / PA1 | (optional) scope | Debug toggles: USB SOF / IN-complete |
 
 **Preamp:** a bare electret capsule gives millivolts, far too little for the ADC, so use a mic module with a gain stage.
 A **MAX9814** module (with automatic gain control, output centred around 1.25 V) works well. A MAX4466 also works.

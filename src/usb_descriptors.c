@@ -31,7 +31,7 @@ const struct usb_device_descriptor dev_descriptor = {
     .idVendor           = 0x1209, /* pid.codes community VID */
     .idProduct          = 0x0002, /* your PID */
     /* Bump when descriptors change: Windows caches them per VID/PID/bcdDevice. */
-    .bcdDevice          = 0x0103,
+    .bcdDevice          = 0x0104,
     .iManufacturer      = 1,
     .iProduct           = 2,
     .iSerialNumber       = 3,
@@ -132,6 +132,29 @@ static const struct usb_endpoint_descriptor audio_iso_ep[] = { {
 } };
 
 /* -------------------------------------------------------------------------- */
+/* AUDIO CONTROL STATUS INTERRUPT ENDPOINT (UAC1 4.4.2.1)                     */
+/* -------------------------------------------------------------------------- */
+
+/* Lets the device tell the host that a control changed on its own (here: the
+ * PTT button flipping Feature Unit mute). The host then re-reads the control
+ * with GET_CUR. Widened to 9 bytes by build_config_descriptor() like every
+ * other audio-class endpoint. */
+static const struct usb_endpoint_descriptor audio_status_ep[] = { {
+    .bLength          = USB_DT_ENDPOINT_SIZE,
+    .bDescriptorType  = USB_DT_ENDPOINT,
+    .bEndpointAddress = EP_AUDIO_STATUS,  /* 0x82 */
+    .bmAttributes     = USB_ENDPOINT_ATTR_INTERRUPT,
+    .wMaxPacketSize   = USB_AUDIO_STATUS_WORD_SIZE,
+    .bInterval        = 10,               /* ms */
+    .extra            = NULL,
+    .extralen         = 0,
+} };
+
+/* libopencm3's DWC driver sizes the TX FIFO as max_size / 4 words (rounding
+ * down), so a 2-byte packet would get no FIFO at all. Round up to a word. */
+#define AUDIO_STATUS_FIFO_SIZE  ((USB_AUDIO_STATUS_WORD_SIZE + 3) & ~3)
+
+/* -------------------------------------------------------------------------- */
 /* INTERFACES                                                                 */
 /* -------------------------------------------------------------------------- */
 
@@ -140,12 +163,12 @@ static const struct usb_interface_descriptor audio_ac_iface[] = { {
     .bDescriptorType = USB_DT_INTERFACE,
     .bInterfaceNumber    = IFACE_AUDIO_CONTROL,
     .bAlternateSetting   = 0,
-    .bNumEndpoints       = 0,
+    .bNumEndpoints       = 1,
     .bInterfaceClass     = USB_CLASS_AUDIO,
     .bInterfaceSubClass  = USB_AUDIO_SUBCLASS_AUDIOCONTROL,
     .bInterfaceProtocol  = 0,
     .iInterface          = 0,
-    .endpoint            = NULL,
+    .endpoint            = audio_status_ep,
     .extra               = audio_ac_cs,
     .extralen            = sizeof(audio_ac_cs),
 } };
@@ -228,7 +251,7 @@ const struct usb_config_descriptor config_descriptor = {
 
 #define UAC1_ENDPOINT_SIZE 9
 
-static uint8_t config_desc_buf[128];
+static uint8_t config_desc_buf[160];
 static uint16_t config_desc_len;
 
 static bool desc_append(uint16_t *pos, const void *src, uint16_t n)
@@ -334,6 +357,24 @@ audio_get_config_descriptor(usbd_device *dev, struct usb_setup_data *req,
 static bool fu_mute;
 static int16_t fu_volume = VOLUME_DB(0);
 
+/* Set once the device drives mute itself (PTT). From then on the device's
+ * state wins: a host SET_CUR is acknowledged, then reverted and reported
+ * back through the status interrupt. */
+static bool device_owns_mute;
+static bool status_pending;
+
+/* SOF frames (ms) to wait before reporting a reverted host request. Linux
+ * caches the value it wrote only after the SET_CUR transfer returns; a status
+ * interrupt arriving earlier invalidates the cache too soon and the host
+ * keeps the stale value. */
+#define STATUS_OVERRIDE_HOLDOFF_MS  20
+static volatile uint8_t status_holdoff;
+
+/* Readable from GDB/OpenOCD: status words delivered to the host, and host
+ * mute requests reverted because the device owns mute. */
+volatile uint32_t audio_status_sent;
+volatile uint32_t audio_mute_overrides;
+
 static void fu_apply(void)
 {
     float gain = fu_mute ? 0.0f
@@ -365,7 +406,15 @@ audio_feature_unit_request(usbd_device *dev, struct usb_setup_data *req,
 
     if (control == UAC1_FU_MUTE_CONTROL) {
         if (req->bRequest == UAC1_SET_CUR && *len >= 1) {
-            fu_mute = (*buf)[0] != 0;
+            bool requested = (*buf)[0] != 0;
+            if (device_owns_mute && requested != fu_mute) {
+                /* Keep the button's state; make the host re-read it. */
+                audio_mute_overrides++;
+                status_holdoff = STATUS_OVERRIDE_HOLDOFF_MS;
+                status_pending = true;
+                return USBD_REQ_HANDLED;
+            }
+            fu_mute = requested;
             fu_apply();
             return USBD_REQ_HANDLED;
         }
@@ -413,6 +462,50 @@ audio_feature_unit_request(usbd_device *dev, struct usb_setup_data *req,
     return USBD_REQ_NOTSUPP;
 }
 
+/* -------------------------------------------------------------------------- */
+/* DEVICE-INITIATED MUTE + STATUS INTERRUPT                                   */
+/* -------------------------------------------------------------------------- */
+
+static bool usb_configured;
+
+void audio_device_set_mute(bool mute)
+{
+    device_owns_mute = true;
+    if (fu_mute == mute) {
+        return;
+    }
+    fu_mute = mute;
+    fu_apply();
+    /* Coalesces: the word only says "Feature Unit changed"; the host reads
+     * the current value, so one pending notification covers any number of
+     * changes. */
+    status_pending = true;
+}
+
+void audio_status_poll(usbd_device *dev)
+{
+    static const uint8_t status_word[USB_AUDIO_STATUS_WORD_SIZE]
+        __attribute__((aligned(4))) = {
+        USB_AUDIO_STATUS_IRQ_PENDING | USB_AUDIO_STATUS_ORIG_AC_IF,
+        AUDIO_FEATURE_UNIT_ID,
+    };
+
+    if (!status_pending || !usb_configured || status_holdoff) {
+        return;
+    }
+    /* Returns 0 while the previous word is still waiting for the host. */
+    if (usbd_ep_write_packet(dev, EP_AUDIO_STATUS, status_word,
+                             sizeof(status_word)) == sizeof(status_word)) {
+        status_pending = false;
+        audio_status_sent++;
+    }
+}
+
+static void usb_bus_reset(void)
+{
+    usb_configured = false;
+}
+
 /* Must be called after usbd_init() and again after every SET_CONFIGURATION,
  * because libopencm3 clears user control callbacks at that point. */
 void usb_register_audio_control_handlers(usbd_device *dev)
@@ -428,6 +521,7 @@ void usb_register_audio_control_handlers(usbd_device *dev)
         USB_REQ_TYPE_CLASS | USB_REQ_TYPE_INTERFACE,
         USB_REQ_TYPE_TYPE | USB_REQ_TYPE_RECIPIENT,
         audio_feature_unit_request);
+    usbd_register_reset_callback(dev, usb_bus_reset);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -521,7 +615,10 @@ static void audio_queue_packet(usbd_device *dev)
 /* Called on SOH at 1khz rate */
 static void audio_sof_callback(void) 
 {
-    gpio_toggle(GPIOA, GPIO0);
+    gpio_toggle(GPIOA, GPIO2);
+    if (status_holdoff) {
+        status_holdoff--;
+    }
 }
 
 static void audio_in_complete(usbd_device *dev, uint8_t ep)
@@ -593,9 +690,16 @@ void usb_set_config(usbd_device *usbd_dev, uint16_t wValue)
                   AUDIO_EP_FIFO_SIZE,
                   audio_in_complete);
 
+    usbd_ep_setup(usbd_dev,
+                  EP_AUDIO_STATUS,
+                  USB_ENDPOINT_ATTR_INTERRUPT,
+                  AUDIO_STATUS_FIFO_SIZE,
+                  NULL);
+
     usbd_register_set_altsetting_callback(usbd_dev, audio_set_interface);
     usbd_register_sof_callback(usbd_dev, audio_sof_callback);
 
     /* libopencm3 flushed our control callbacks before calling us. */
     usb_register_audio_control_handlers(usbd_dev);
+    usb_configured = true;
 }

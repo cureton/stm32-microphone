@@ -8,6 +8,7 @@
 
 #include "usb_descriptors.h"
 #include "audio_adc.h"
+#include "ptt.h"
 
 /* Global USB device handle (only used here) */
 static usbd_device *usbdev;
@@ -42,8 +43,10 @@ static void gpio_setup(void)
     gpio_mode_setup(GPIOC, GPIO_MODE_OUTPUT, GPIO_PUPD_NONE, GPIO13);
     gpio_set(GPIOC, GPIO13);
 
-    gpio_mode_setup(GPIOA, GPIO_MODE_OUTPUT, GPIO_PUPD_NONE, GPIO0);
-    gpio_clear(GPIOA, GPIO0);
+    /* Scope debug toggles: PA2 = SOF, PA1 = IN complete. PA0 is the KEY
+     * button (PTT). */
+    gpio_mode_setup(GPIOA, GPIO_MODE_OUTPUT, GPIO_PUPD_NONE, GPIO2);
+    gpio_clear(GPIOA, GPIO2);
 
     gpio_mode_setup(GPIOA, GPIO_MODE_OUTPUT, GPIO_PUPD_NONE, GPIO1);
     gpio_clear(GPIOA, GPIO1);
@@ -95,10 +98,17 @@ int main(void)
     audio_adc_init();   /* PB1 analog input; capture starts on USB alt 1 */
 
     usb_set_unique_serial();
+#ifdef PTT_BUTTON
+    ptt_init();         /* KEY on PA0 drives Feature Unit mute; starts muted */
+#endif
     usb_setup();
 
     while (1) {
         usbd_poll(usbdev);
+#ifdef PTT_BUTTON
+        ptt_poll();
+#endif
+        audio_status_poll(usbdev);
     }
 
     return 0;

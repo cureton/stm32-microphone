@@ -2,7 +2,7 @@ PROJECT = microphone
 BUILD_DIR = bin
 
 SHARED_DIR = 
-CFILES = main.c usb_descriptors.c audio_adc.c
+CFILES = main.c usb_descriptors.c audio_adc.c ptt.c
 CFILES += 
 AFILES +=
 LDLIBS+= -lm
@@ -17,6 +17,14 @@ endif
 # Run `make clean` when changing it: objects do not depend on these flags.
 ifneq ($(DEEMPHASIS_US),)
 TGT_CFLAGS += -DAUDIO_DEEMPHASIS_US=$(DEEMPHASIS_US)
+endif
+
+# PTT on the Black Pill KEY button (PA0): held = unmuted, released = muted,
+# reported to the host via the AudioControl status interrupt. On by default;
+# `make PTT_BUTTON=0` keeps the mic always live. `make clean` when changing.
+PTT_BUTTON ?= 1
+ifeq ($(PTT_BUTTON),1)
+TGT_CFLAGS += -DPTT_BUTTON
 endif
 
 # TODO - you will need to edit these two lines!

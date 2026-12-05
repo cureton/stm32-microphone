@@ -2,7 +2,6 @@
 #include <stdbool.h>
 #include <math.h>
 
-#include <libopencm3/stm32/gpio.h>
 #include <libopencm3/usb/usbd.h>
 #include <libopencm3/usb/usbstd.h>
 
@@ -13,9 +12,16 @@
 #include "usb_audio_uac2.h"
 #endif
 #include "usb_descriptors.h"
+#ifdef HID_TELEPHONY
+#include "hid_telephony.h"
+#define HID_INTERFACES 1
+#else
+#define HID_INTERFACES 0
+#endif
 
 #include "audio_ep_next_frame.h"
 #include "audio_adc.h"
+#include "trace.h"
 
 static uint8_t audio_stream_cur_altsetting = 0;
 
@@ -41,11 +47,12 @@ const struct usb_device_descriptor dev_descriptor = {
     .bMaxPacketSize0    = 64,
     .idVendor           = 0x1209, /* pid.codes community VID */
     .idProduct          = 0x0002, /* your PID */
-    /* Bump when descriptors change: Windows caches them per VID/PID/bcdDevice. */
+    /* Bump when descriptors change: Windows caches them per VID/PID/bcdDevice.
+     * The low nibble is odd when the HID telephony interface is present. */
 #ifdef AUDIO_UAC2
-    .bcdDevice          = 0x0204,
+    .bcdDevice          = 0x0204 + HID_INTERFACES,
 #else
-    .bcdDevice          = 0x0104,
+    .bcdDevice          = 0x0104 + HID_INTERFACES,
 #endif
     .iManufacturer      = 1,
     .iProduct           = 2,
@@ -352,6 +359,12 @@ static const struct usb_interface interfaces[] = {
         .altsetting     = audio_as_iface,
         .cur_altsetting = &audio_stream_cur_altsetting,   /* REQUIRED */
     },
+#ifdef HID_TELEPHONY
+    {
+        .num_altsetting = 1,
+        .altsetting     = hid_tel_iface,
+    },
+#endif
 };
 
 /* -------------------------------------------------------------------------- */
@@ -362,7 +375,7 @@ const struct usb_config_descriptor config_descriptor = {
     .bLength             = USB_DT_CONFIGURATION_SIZE,
     .bDescriptorType     = USB_DT_CONFIGURATION,
     .wTotalLength        = 0,   /* filled in by library */
-    .bNumInterfaces      = 2,
+    .bNumInterfaces      = 2 + HID_INTERFACES,
     .bConfigurationValue = 1,
     .iConfiguration      = 0,
     .bmAttributes        = 0x80, /* bus powered */
@@ -395,7 +408,7 @@ const struct usb_config_descriptor config_descriptor = {
 #define AUDIO_IS_UAC2 0
 #endif
 
-static uint8_t config_desc_buf[192];
+static uint8_t config_desc_buf[224];
 static uint16_t config_desc_len;
 
 static bool desc_append(uint16_t *pos, const void *src, uint16_t n)
@@ -533,11 +546,13 @@ static void fu_apply(void)
 static void fu_host_set_mute(bool requested)
 {
     if (device_owns_mute && requested != fu_mute) {
+        TRACE(TR_UAC_SET_MUTE, requested, 1);
         audio_mute_overrides++;
         status_holdoff = STATUS_OVERRIDE_HOLDOFF_MS;
         status_pending = true;
         return;
     }
+    TRACE(TR_UAC_SET_MUTE, requested, 0);
     fu_mute = requested;
     fu_apply();
 }
@@ -648,6 +663,7 @@ audio_class_request(usbd_device *dev, struct usb_setup_data *req,
     if (control == UAC2_FU_MUTE_CONTROL && req->bRequest == UAC2_REQ_CUR) {
         if (get) {
             d[0] = fu_mute;
+            TRACE(TR_UAC_GET_MUTE, fu_mute, 0);
             return reply_data(buf, len, d, 1);
         }
         if (*len < 1) {
@@ -714,6 +730,7 @@ audio_class_request(usbd_device *dev, struct usb_setup_data *req,
         }
         if (req->bRequest == UAC1_GET_CUR) {
             d[0] = fu_mute;
+            TRACE(TR_UAC_GET_MUTE, fu_mute, 0);
             return reply_data(buf, len, d, 1);
         }
         return USBD_REQ_NOTSUPP;
@@ -757,10 +774,16 @@ void audio_device_set_mute(bool mute)
     }
     fu_mute = mute;
     fu_apply();
+    TRACE(TR_DEV_MUTE, mute, 0);
     /* Coalesces: the message only says "mute changed"; the host reads the
      * current value, so one pending notification covers any number of
      * changes. */
     status_pending = true;
+}
+
+bool audio_device_muted(void)
+{
+    return fu_mute;
 }
 
 void audio_status_poll(usbd_device *dev)
@@ -791,12 +814,17 @@ void audio_status_poll(usbd_device *dev)
                              sizeof(status_word)) == sizeof(status_word)) {
         status_pending = false;
         audio_status_sent++;
+        TRACE(TR_UAC_NOTIFY, 0, 0);
     }
 }
 
 static void usb_bus_reset(void)
 {
     usb_configured = false;
+    TRACE(TR_USB_RESET, 0, 0);
+#ifdef HID_TELEPHONY
+    hid_tel_reset();
+#endif
 }
 
 /* Must be called after usbd_init() and again after every SET_CONFIGURATION,
@@ -814,6 +842,9 @@ void usb_register_audio_control_handlers(usbd_device *dev)
         USB_REQ_TYPE_CLASS | USB_REQ_TYPE_INTERFACE,
         USB_REQ_TYPE_TYPE | USB_REQ_TYPE_RECIPIENT,
         audio_class_request);
+#ifdef HID_TELEPHONY
+    hid_tel_register_control(dev);
+#endif
     usbd_register_reset_callback(dev, usb_bus_reset);
 }
 
@@ -872,8 +903,6 @@ static void audio_queue_packet(usbd_device *dev)
     uint32_t avail = audio_adc_available();
     uint32_t n;
 
-    gpio_clear(GPIOC, GPIO13);
-
     if (audio_priming) {
         /* Send silence until the FIFO reaches its target level so the
          * IN-completion chain keeps running from the first frame. */
@@ -903,25 +932,24 @@ static void audio_queue_packet(usbd_device *dev)
 
     if (written == len) {
         audio_write_ok++;
-        gpio_set(GPIOC, GPIO13);
     } else {
         audio_write_failed++;
     }
 }
 
-/* Called on SOH at 1khz rate */
-static void audio_sof_callback(void) 
+/* Called on SOF at 1 kHz */
+static void audio_sof_callback(void)
 {
-    gpio_toggle(GPIOA, GPIO2);
     if (status_holdoff) {
         status_holdoff--;
     }
+#ifdef HID_TELEPHONY
+    hid_tel_sof();
+#endif
 }
 
 static void audio_in_complete(usbd_device *dev, uint8_t ep)
 {
-    gpio_toggle(GPIOA, GPIO1);
-
     if (ep == (EP_AUDIO_IN & 0x7f) && audio_streaming_enabled) {
         audio_queue_packet(dev);
     }
@@ -938,6 +966,7 @@ static void audio_set_interface(usbd_device *dev, uint16_t iface, uint16_t alt)
     }
 
     audio_streaming_enabled = (alt == 1);
+    TRACE(TR_STREAM, alt, 0);
     /* Drop any packet left from the previous stream before (re)starting. */
     audio_ep_flush(EP_AUDIO_IN);
     if (audio_streaming_enabled) {
@@ -992,6 +1021,9 @@ void usb_set_config(usbd_device *usbd_dev, uint16_t wValue)
                   USB_ENDPOINT_ATTR_INTERRUPT,
                   AUDIO_STATUS_FIFO_SIZE,
                   NULL);
+#ifdef HID_TELEPHONY
+    hid_tel_set_config(usbd_dev);
+#endif
 
     usbd_register_set_altsetting_callback(usbd_dev, audio_set_interface);
     usbd_register_sof_callback(usbd_dev, audio_sof_callback);
@@ -999,4 +1031,5 @@ void usb_set_config(usbd_device *usbd_dev, uint16_t wValue)
     /* libopencm3 flushed our control callbacks before calling us. */
     usb_register_audio_control_handlers(usbd_dev);
     usb_configured = true;
+    TRACE(TR_USB_CONFIG, 0, 0);
 }

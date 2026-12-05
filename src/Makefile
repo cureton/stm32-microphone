@@ -2,7 +2,7 @@ PROJECT = microphone
 BUILD_DIR = bin
 
 SHARED_DIR = 
-CFILES = main.c usb_descriptors.c audio_adc.c ptt.c
+CFILES = main.c usb_descriptors.c audio_adc.c ptt.c hid_telephony.c trace.c
 CFILES += 
 AFILES +=
 LDLIBS+= -lm
@@ -25,6 +25,19 @@ endif
 PTT_BUTTON ?= 1
 ifeq ($(PTT_BUTTON),1)
 TGT_CFLAGS += -DPTT_BUTTON
+endif
+
+# HID telephony interface (Phone Mute / Hook Switch, LED Mute / Off-Hook) so
+# call apps such as Teams follow the PTT. Needs PTT_BUTTON=1. On by default;
+# `make HID_TELEPHONY=0` to leave it out. `make clean` when changing.
+HID_TELEPHONY ?= 1
+ifeq ($(PTT_BUTTON)$(HID_TELEPHONY),11)
+TGT_CFLAGS += -DHID_TELEPHONY
+# RAM event log of PTT / HID / UAC mute traffic, read over SWD (trace.h).
+EVENT_TRACE ?= 1
+ifeq ($(EVENT_TRACE),1)
+TGT_CFLAGS += -DEVENT_TRACE
+endif
 endif
 
 # USB Audio Class version: 2 (default) or 1 (`make UAC_VERSION=1`).

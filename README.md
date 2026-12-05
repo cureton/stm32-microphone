@@ -39,9 +39,8 @@ latency target all follow from it.
 | 3V3 / GND | Preamp `VDD` / `GND` | Preamp power |
 | PA11 / PA12 | USB D− / D+ | USB full-speed |
 | SWDIO / SWCLK / GND | ST-Link | Flashing and debugging |
-| PC13 | On-board LED (active low) | Flickers while streaming: on while each packet is queued |
+| PC13 | On-board LED (active low) | Mic state: off = muted, on = live (PTT held), blinking = latched open from a call app (see [Calls](#calls-hid-telephony)) |
 | PA0 | KEY button, or any button to GND | Push-to-talk (`PTT_BUTTON=1`, default): low (pressed) = unmuted, high = muted. Internal pull-up enabled |
-| PA2 / PA1 | (optional) scope | Debug toggles: USB SOF / IN-complete |
 
 **Preamp:** a bare electret capsule gives millivolts, far too little for the ADC, so use a mic module with a gain stage.
 A **MAX9814** module (with automatic gain control, output centred around 1.25 V) works well. A MAX4466 also works.
@@ -140,6 +139,11 @@ gdb-multiarch -q src/microphone.elf \
 | `pkt_short` / `pkt_long` | 15- and 17-sample packets sent to correct clock drift |
 | `adc_min` / `adc_max` | Raw 12-bit ADC range since capture started (useful for setting input level) |
 
+With HID telephony (the default) there is also an **event log** of mute traffic: PTT edges, OS mute requests,
+the call app's LED reports and the Phone Mute presses sent, each with a millisecond timestamp.
+It is a 128-entry ring in RAM (`trace_buf`, `trace_count`, format in `src/trace.h`), readable over SWD while the firmware runs,
+which makes it possible to watch how an app such as Teams behaves during a call. `EVENT_TRACE=0` leaves it out.
+
 ## Volume and mute
 
 The device exposes **Mute** and **Volume** controls (−40 dB to +24 dB in 1 dB steps), so the host's input-level slider works.
@@ -164,6 +168,44 @@ While PTT is enabled the button owns mute: if the host or a user tries to mute o
 with the button, the device accepts the request, keeps its own state, and tells the host to read it again
 (after ~20 ms, because Linux caches the value it wrote only after the request completes). Build with `PTT_BUTTON=0`
 for an always-live microphone.
+The one exception is a call app using the HID telephony interface: during a call, muting or unmuting in the app is
+honoured (see [Calls](#calls-hid-telephony)).
+
+## Calls (HID telephony)
+
+Call apps such as Microsoft Teams keep their **own** mute and largely ignore the OS microphone mute, so on its own the
+PTT button would leave Teams' mute icon out of step. With `HID_TELEPHONY=1` (the default, needs `PTT_BUTTON=1`) the device
+also presents a HID **telephony** interface, like a headset's call buttons (interrupt IN endpoint 0x83):
+
+| Report | Direction | Contents |
+|---|---|---|
+| Input 1 | Device → app | Hook Switch (mirrors the app's Off-Hook), Phone Mute (a press toggles the app's mute) |
+| Output 1 | App → device | LED Off-Hook (a call is up), LED Mute (the app's mute state), LED Ring |
+
+On Linux it binds as a plain `hidraw` device (no input events), so nothing on the desktop reacts to it.
+
+**Mute model.** The device mute (what the audio actually does) is the single source of truth:
+
+- **PTT press / release** sets it. The app usually follows the OS mute change by itself (Teams: ~0.35 s later); if it has
+  not after 0.6 s, the device sends a Phone Mute press (held 150 ms, like a real button) to bring it into line.
+- **Joining a call**: the device keeps its state (muted unless PTT is held) and pushes the app into line, even though Teams
+  tries to unmute the mic when it joins.
+- **Muting or unmuting in the app** (button, Ctrl+Shift+M, Ctrl+Space) during a call is **adopted**: unmuting there latches the
+  mic open without holding PTT, and the LED blinks to show it. The next PTT release, a mute in the app, or the call ending
+  clears it. App changes are only honoured while the app reports a call (Off-Hook).
+- **Call end** always returns to the button state, so the mic is never left open after hanging up.
+- For 1.5 s after the device changes mute or sends a press, app changes in the other direction are treated as the app
+  settling rather than the user.
+
+| LED | Meaning |
+|---|---|
+| Off | Muted |
+| On | Live, PTT held (or no call app involved) |
+| Blinking (2 Hz) | Live, latched open from the call app |
+
+Tested with Teams on Windows 11. Teams accepts Phone Mute from this generic (non-certified) device, but missed presses
+that were only a few milliseconds long; it also sets Off-Hook for a few seconds when the device is plugged in, with no call.
+`HID_TELEPHONY=0` leaves the interface out (bcdDevice 2.04 / 1.04 instead of 2.05 / 1.05).
 
 ## USB Audio Class 1 or 2
 
@@ -191,6 +233,8 @@ The two builds use different `bcdDevice` values (1.04 / 2.04) and product names,
 | `src/usb_audio_uac1.h` | UAC1 constants, plus entity IDs and audio format parameters shared by both builds |
 | `src/usb_audio_uac2.h` | UAC2 constants (`UAC_VERSION=2`) |
 | `src/ptt.c` | KEY button push-to-talk: debounce and device-side mute |
+| `src/hid_telephony.c` | HID telephony interface: call state from the app, Phone Mute presses, mute adoption |
+| `src/trace.c` | RAM event log for debugging host interaction |
 | `src/audio_ep_next_frame.h` | Schedules isochronous IN packets for the correct odd/even frame |
 
 ### Note on libopencm3's endpoint FIFO size

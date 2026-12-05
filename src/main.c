@@ -9,6 +9,9 @@
 #include "usb_descriptors.h"
 #include "audio_adc.h"
 #include "ptt.h"
+#ifdef HID_TELEPHONY
+#include "hid_telephony.h"
+#endif
 
 /* Global USB device handle (only used here) */
 static usbd_device *usbdev;
@@ -39,17 +42,9 @@ static void gpio_setup(void)
     gpio_mode_setup(GPIOA, GPIO_MODE_OUTPUT, GPIO_PUPD_NONE, GPIO9);
     gpio_set(GPIOA, GPIO9);
 
-    /* LED on PC13 (optional) */
+    /* LED on PC13 (active low): lit while the microphone is live. */
     gpio_mode_setup(GPIOC, GPIO_MODE_OUTPUT, GPIO_PUPD_NONE, GPIO13);
     gpio_set(GPIOC, GPIO13);
-
-    /* Scope debug toggles: PA2 = SOF, PA1 = IN complete. PA0 is the KEY
-     * button (PTT). */
-    gpio_mode_setup(GPIOA, GPIO_MODE_OUTPUT, GPIO_PUPD_NONE, GPIO2);
-    gpio_clear(GPIOA, GPIO2);
-
-    gpio_mode_setup(GPIOA, GPIO_MODE_OUTPUT, GPIO_PUPD_NONE, GPIO1);
-    gpio_clear(GPIOA, GPIO1);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -71,6 +66,37 @@ static void usb_setup(void)
     usbd_register_set_config_callback(usbdev, usb_set_config);
     /* UAC1 config descriptor (9-byte endpoints) + Feature Unit mute/volume. */
     usb_register_audio_control_handlers(usbdev);
+}
+
+/* -------------------------------------------------------------------------- */
+/* LIVE LED                                                                   */
+/* -------------------------------------------------------------------------- */
+
+/* PC13 lit = microphone live (device mute off): the audio actually sent,
+ * whatever an app's own mute icon says. Blinks (2 Hz) while the mic is
+ * latched open from the call app rather than held open by PTT. Only written
+ * on change, so the pin is otherwise quiet. */
+#define LATCHED_BLINK_MS 250
+
+static void live_led_update(void)
+{
+    static int last = -1;
+    bool live = !audio_device_muted();
+
+#ifdef HID_TELEPHONY
+    if (live && hid_tel_latched_open() && !ptt_pressed()) {
+        live = (ptt_millis() / LATCHED_BLINK_MS) & 1;
+    }
+#endif
+
+    if (live != last) {
+        last = live;
+        if (live) {
+            gpio_clear(GPIOC, GPIO13);
+        } else {
+            gpio_set(GPIOC, GPIO13);
+        }
+    }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -109,6 +135,10 @@ int main(void)
         ptt_poll();
 #endif
         audio_status_poll(usbdev);
+        live_led_update();
+#ifdef HID_TELEPHONY
+        hid_tel_poll(usbdev);
+#endif
     }
 
     return 0;

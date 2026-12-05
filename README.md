@@ -1,0 +1,131 @@
+# STM32 USB Microphone
+
+A USB Audio Class 1 (UAC1) microphone built from an STM32F411CE board and an analog mic preamp.
+Plug it into a computer and it shows up as a standard USB microphone. No drivers needed.
+
+![Mic preamp wired to PB1 on an STM32F411CE board, connected over USB to a host PC](docs/hardware.svg)
+
+- **Format:** 8 kHz, mono, 16-bit PCM
+- **Input:** PB1 (ADC1_IN9), sampled at 32 kHz (4× oversampled)
+- **Processing:** 95-tap FIR anti-alias filter, decimation by 4, DC blocker
+- **USB:** full-speed isochronous IN endpoint, asynchronous (sends 7/8/9 samples per frame to track clock drift)
+- **Built with:** [libopencm3](https://github.com/libopencm3/libopencm3), no vendor HAL
+
+## How it works
+
+```
+mic ─► preamp ─► PB1 ─► ADC1 ──DMA──► ring buffer ─► FIR + ÷4 + DC block ─► FIFO ─► USB iso IN
+                         ▲                                                          (1 packet / ms)
+                    TIM2 @ 32 kHz
+```
+
+1. **TIM2** triggers **ADC1** at 32 kHz from the 25 MHz crystal (96 MHz system clock).
+2. **DMA2 Stream0** copies conversions into a circular buffer and interrupts on each half (every 2 ms).
+3. The interrupt handler low-pass filters, keeps every 4th sample, removes the DC offset, and pushes 16-bit samples into a FIFO.
+4. On each USB frame, the IN-completion callback sends the next packet. The ADC clock and the host's USB clock differ slightly, so the packet carries 7, 8 or 9 samples to keep the FIFO near its target level (about 4 ms of latency).
+
+Capture starts when the host opens the microphone and stops when it closes it.
+
+## Hardware
+
+| Board pin | Connects to | Purpose |
+|---|---|---|
+| **PB1** | Preamp `OUT` | Analog audio input (ADC1_IN9) |
+| 3V3 / GND | Preamp `VDD` / `GND` | Preamp power |
+| PA11 / PA12 | USB D− / D+ | USB full-speed |
+| SWDIO / SWCLK / GND | ST-Link | Flashing and debugging |
+| PC13 | On-board LED (active low) | Flickers while streaming: on while each packet is queued |
+| PA0 / PA1 | (optional) scope | Debug toggles: USB SOF / IN-complete |
+
+**Preamp:** a bare electret capsule gives millivolts, far too little for the ADC, so use a mic module with a gain stage.
+A **MAX9814** module (with automatic gain control, output centred around 1.25 V) works well. A MAX4466 also works.
+Power it from the board's clean 3.3 V and keep its ground close to the board's ground.
+
+The code assumes a **25 MHz HSE crystal**, as on the common "Black Pill" STM32F411CE boards.
+
+## Building
+
+Requirements: `arm-none-eabi-gcc` with newlib, `make`, and `openocd` for flashing.
+On Debian/Ubuntu:
+
+```sh
+sudo apt install gcc-arm-none-eabi libnewlib-arm-none-eabi make openocd gdb-multiarch
+```
+
+```sh
+git clone --recurse-submodules https://github.com/cureton/stm32-microphone.git
+cd stm32-microphone
+make -C libopencm3 TARGETS=stm32/f4      # once
+make -C src                              # builds src/microphone.elf / .bin
+```
+
+### Test tone
+
+To check the USB side without a microphone attached:
+
+```sh
+make -C src clean && make -C src TEST_TONE=1
+```
+
+This replaces the ADC data with a 1 kHz sine. Timing still comes from the real TIM2/ADC/DMA, so everything except the analog input is tested.
+
+## Flashing
+
+With an ST-Link connected to the SWD pins:
+
+```sh
+cd src
+openocd -f interface/stlink.cfg -f target/stm32f4x.cfg \
+        -c "program microphone.elf verify reset exit"
+```
+
+The board should then show up as **"STM32F411 UAC1 Microphone"** (USB ID `1209:0002`).
+
+## Testing
+
+On Linux:
+
+```sh
+arecord -l                                            # find the card
+arecord -D hw:Microphone -f S16_LE -r 8000 -c 1 -d 5 test.wav
+```
+
+On Windows and macOS, select the device as the input in your sound settings.
+So far the firmware has only been tested on Linux.
+
+## Debugging
+
+The firmware keeps counters in a global `audio_stats` struct that you can read from GDB while it runs:
+
+```sh
+openocd -f interface/stlink.cfg -f target/stm32f4x.cfg &
+gdb-multiarch -q src/microphone.elf \
+  -ex 'target extended-remote :3333' -ex 'monitor halt' \
+  -ex 'p audio_stats' -ex 'monitor resume' -ex 'detach' -ex 'quit'
+```
+
+| Field | Meaning |
+|---|---|
+| `samples_out` | 8 kHz samples produced |
+| `fifo_underruns` / `fifo_overruns` | FIFO ran empty / full (should stay 0) |
+| `adc_overruns` | ADC data lost because DMA fell behind (should stay 0) |
+| `pkt_short` / `pkt_long` | 7- and 9-sample packets sent to correct clock drift |
+| `adc_min` / `adc_max` | Raw 12-bit ADC range since capture started (useful for setting input level) |
+
+If audio is too quiet or clips, adjust `ADC_TO_PCM_GAIN` in `src/audio_adc.c`.
+
+## Source layout
+
+| File | Contents |
+|---|---|
+| `src/main.c` | Clocks, GPIO, USB init, main loop |
+| `src/audio_adc.c` | TIM2 / ADC1 / DMA capture, FIR decimator, sample FIFO |
+| `src/usb_descriptors.c` | UAC1 descriptors, streaming callbacks, packet sizing |
+| `src/usb_audio_uac1.h` | UAC1 constants and audio format parameters |
+| `src/audio_ep_next_frame.h` | Schedules isochronous IN packets for the correct odd/even frame |
+
+### Note on libopencm3's endpoint FIFO size
+
+libopencm3's DWC (OTG FS) driver allocates an IN endpoint's TX FIFO as `max_size / 4` words, **rounding down**.
+With 18-byte (9-sample) packets that gives a 16-byte FIFO, and the first long packet corrupts the stream.
+The firmware passes a size rounded up to whole words (`AUDIO_EP_FIFO_SIZE`) when it sets up the endpoint.

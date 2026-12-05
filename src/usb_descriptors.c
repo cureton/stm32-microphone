@@ -1,6 +1,5 @@
 #include <stddef.h>
 #include <stdbool.h>
-#include <math.h>
 
 #include <libopencm3/stm32/gpio.h>
 #include <libopencm3/usb/usbd.h>
@@ -12,10 +11,7 @@
 #include "usb_descriptors.h"
 
 #include "audio_ep_next_frame.h"
-
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
+#include "audio_adc.h"
 
 static uint8_t audio_stream_cur_altsetting = 0;
 
@@ -122,10 +118,11 @@ static const struct usb_endpoint_descriptor audio_iso_ep[] = { {
     .bLength          = USB_DT_ENDPOINT_SIZE,
     .bDescriptorType  = USB_DT_ENDPOINT,
     .bEndpointAddress = EP_AUDIO_IN,     /* 0x81 */
-    /* Samples are paced from USB SOF, so this endpoint is synchronous. */
+    /* Samples are paced by the ADC timer (crystal), not USB SOF, so the
+     * endpoint is asynchronous; packet size varies by +/-1 sample. */
     .bmAttributes     = USB_ENDPOINT_ATTR_ISOCHRONOUS |
-                        USB_ENDPOINT_ATTR_SYNC,
-    .wMaxPacketSize   = AUDIO_PACKET_SIZE+4,
+                        USB_ENDPOINT_ATTR_ASYNC,
+    .wMaxPacketSize   = AUDIO_MAX_PACKET_SIZE,
     .bInterval        = 1,
     .extra            = audio_cs_ep,
     .extralen         = sizeof(audio_cs_ep),
@@ -227,38 +224,71 @@ const char *usb_strings[] = {
 /* -------------------------------------------------------------------------- */
 
 static volatile bool audio_streaming_enabled = false;
-static uint32_t audio_phase;
+static bool audio_priming;
 static volatile uint32_t audio_write_ok;
 static volatile uint32_t audio_write_failed;
 
+/*
+ * Pick how many samples to send this frame. The FIFO is filled by the ADC at
+ * the crystal rate and drained here at the host's SOF rate; nudging the
+ * packet size by one sample keeps the fill level near AUDIO_FIFO_TARGET.
+ */
+static uint32_t audio_frame_samples(uint32_t avail)
+{
+    const uint32_t hysteresis = AUDIO_SAMPLES_PER_FRAME / 2;
+
+    if (avail > AUDIO_FIFO_TARGET + hysteresis) {
+        audio_stats.pkt_long++;
+        return AUDIO_SAMPLES_PER_FRAME + 1;
+    }
+    if (avail < AUDIO_FIFO_TARGET - hysteresis) {
+        audio_stats.pkt_short++;
+        return AUDIO_SAMPLES_PER_FRAME - 1;
+    }
+    return AUDIO_SAMPLES_PER_FRAME;
+}
+
 static void audio_queue_packet(usbd_device *dev)
 {
-    static uint8_t pcm[AUDIO_PACKET_SIZE];
-    uint32_t next_phase = audio_phase;
-    const unsigned sample_count = AUDIO_PACKET_SIZE / AUDIO_BYTES_PER_SAMPLE;
+    /* Word-aligned: the DWC driver copies into the FIFO as uint32_t. */
+    static int16_t pcm[AUDIO_EP_FIFO_SIZE / AUDIO_BYTES_PER_SAMPLE]
+        __attribute__((aligned(4)));
+    static int16_t last_sample;
+    uint32_t avail = audio_adc_available();
+    uint32_t n;
 
     gpio_clear(GPIOC, GPIO13);
-    for (unsigned i = 0; i < sample_count; i++) {
-        float t = 2.0f * (float)M_PI * 1000.0f *
-                  (float)next_phase / (float)AUDIO_SAMPLE_RATE_HZ;
-        int16_t sample = (int16_t)(sinf(t) * 30000.0f);
 
-        pcm[2 * i] = (uint8_t)(sample & 0xff);
-        pcm[2 * i + 1] = (uint8_t)(((uint16_t)sample >> 8) & 0xff);
-
-        next_phase++;
-        if (next_phase == AUDIO_SAMPLE_RATE_HZ) {
-            next_phase = 0;
+    if (audio_priming) {
+        /* Send silence until the FIFO reaches its target level so the
+         * IN-completion chain keeps running from the first frame. */
+        if (avail >= AUDIO_FIFO_TARGET) {
+            audio_priming = false;
+        }
+        n = AUDIO_SAMPLES_PER_FRAME;
+        for (uint32_t i = 0; i < n; i++) {
+            pcm[i] = 0;
+        }
+    } else {
+        n = audio_frame_samples(avail);
+        uint32_t got = audio_adc_read(pcm, n);
+        if (got) {
+            last_sample = pcm[got - 1];
+        }
+        /* Underrun: hold the last value rather than clicking to zero. */
+        for (uint32_t i = got; i < n; i++) {
+            pcm[i] = last_sample;
+            audio_stats.fifo_underruns++;
         }
     }
 
-    uint16_t written = audio_ep_write_next_frame(dev, EP_AUDIO_IN,
-                                             pcm, AUDIO_PACKET_SIZE);
+    /* Cortex-M is little-endian, matching USB audio PCM byte order. */
+    uint16_t len = (uint16_t)(n * AUDIO_BYTES_PER_SAMPLE);
+    uint16_t written = audio_ep_write_next_frame(dev, EP_AUDIO_IN, pcm, len);
 
-    if (written == AUDIO_PACKET_SIZE) {
-        audio_phase = next_phase;
+    if (written == len) {
         audio_write_ok++;
-	gpio_set(GPIOC, GPIO13);
+        gpio_set(GPIOC, GPIO13);
     } else {
         audio_write_failed++;
     }
@@ -291,8 +321,11 @@ static void audio_set_interface(usbd_device *dev, uint16_t iface, uint16_t alt)
 
     audio_streaming_enabled = (alt == 1);
     if (audio_streaming_enabled) {
-        audio_phase = 0;
+        audio_priming = true;
+        audio_adc_start();
         audio_queue_packet(dev);
+    } else {
+        audio_adc_stop();
     }
 }
 
@@ -331,7 +364,7 @@ void usb_set_config(usbd_device *usbd_dev, uint16_t wValue)
     usbd_ep_setup(usbd_dev,
                   EP_AUDIO_IN,
                   USB_ENDPOINT_ATTR_ISOCHRONOUS,
-                  AUDIO_PACKET_SIZE,
+                  AUDIO_EP_FIFO_SIZE,
                   audio_in_complete);
 
     usbd_register_set_altsetting_callback(usbd_dev, audio_set_interface);

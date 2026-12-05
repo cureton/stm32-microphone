@@ -7,6 +7,7 @@
 #include <libopencm3/usb/usbd.h>
 
 #include "usb_descriptors.h"
+#include "audio_adc.h"
 
 /* Global USB device handle (only used here) */
 static usbd_device *usbdev;
@@ -89,6 +90,7 @@ int main(void)
 {
     clock_setup();
     gpio_setup();
+    audio_adc_init();   /* PB1 analog input; capture starts on USB alt 1 */
 
     usb_set_unique_serial();
     usb_setup();

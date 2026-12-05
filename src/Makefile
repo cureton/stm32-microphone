@@ -2,10 +2,15 @@ PROJECT = microphone
 BUILD_DIR = bin
 
 SHARED_DIR = 
-CFILES = main.c usb_descriptors.c
+CFILES = main.c usb_descriptors.c audio_adc.c
 CFILES += 
 AFILES +=
 LDLIBS+= -lm
+
+# `make TEST_TONE=1` replaces ADC samples with a 1 kHz sine (still ADC-paced).
+ifeq ($(TEST_TONE),1)
+TGT_CFLAGS += -DAUDIO_TEST_TONE
+endif
 
 # TODO - you will need to edit these two lines!
 DEVICE=STM32F411CE

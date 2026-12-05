@@ -104,11 +104,24 @@
 /* Audio format parameters                                                    */
 /* -------------------------------------------------------------------------- */
 
-/* 48 kHz / mono / 16-bit mic */
+/* 8 kHz / mono / 16-bit mic */
 #define AUDIO_SAMPLE_RATE_HZ        8000
 #define AUDIO_NUM_CHANNELS          1
 #define AUDIO_BITS_PER_SAMPLE       16
 #define AUDIO_BYTES_PER_SAMPLE      (AUDIO_BITS_PER_SAMPLE / 8)
 
+/* Nominal samples per 1 ms USB frame. */
+#define AUDIO_SAMPLES_PER_FRAME     (AUDIO_SAMPLE_RATE_HZ / 1000)
+
 /* Packet size for 1ms USB frames: Fs * channels * bytes_per_sample / 1000 */
 #define AUDIO_PACKET_SIZE  ((AUDIO_SAMPLE_RATE_HZ * AUDIO_NUM_CHANNELS * AUDIO_BYTES_PER_SAMPLE) / 1000)
+
+/* Asynchronous endpoint: the ADC clock is independent of USB SOF, so packets
+ * carry N-1, N or N+1 samples to track the clock difference. */
+#define AUDIO_MAX_PACKET_SIZE \
+    ((AUDIO_SAMPLES_PER_FRAME + 1) * AUDIO_NUM_CHANNELS * AUDIO_BYTES_PER_SAMPLE)
+
+/* Size passed to usbd_ep_setup(). libopencm3's DWC driver allocates the TX
+ * FIFO as max_size / 4 words (rounding DOWN), so an 18-byte packet would
+ * overflow a 16-byte FIFO and corrupt the stream. Round up to whole words. */
+#define AUDIO_EP_FIFO_SIZE          ((AUDIO_MAX_PACKET_SIZE + 3) & ~3)

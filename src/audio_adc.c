@@ -50,6 +50,13 @@
 
 #define TEST_TONE_HZ        1000.0f
 
+#ifdef AUDIO_DEEMPHASIS_US
+/* Optional de-emphasis: one-pole low-pass, -6 dB/octave above
+ * 1 / (2 pi tau), normalised to 0 dB at DEEMPH_REF_HZ. */
+#define DEEMPH_TAU_S        ((float)(AUDIO_DEEMPHASIS_US) * 1e-6f)
+#define DEEMPH_REF_HZ       1000.0f
+#endif
+
 _Static_assert((AUDIO_FIFO_SIZE & (AUDIO_FIFO_SIZE - 1)) == 0,
                "AUDIO_FIFO_SIZE must be a power of two");
 _Static_assert(ADC_HALF_SAMPLES % AUDIO_ADC_OVERSAMPLE == 0,
@@ -69,6 +76,12 @@ static unsigned fir_pos;
 static unsigned decim_phase;
 
 static float dc_x1, dc_y1;
+
+#ifdef AUDIO_DEEMPHASIS_US
+static float deemph_a;      /* y += a * (x - y)              */
+static float deemph_gain;   /* makes the response 0 dB at 1 kHz */
+static float deemph_y;
+#endif
 
 /* Host-controlled gain (USB Feature Unit mute/volume), linear. */
 static volatile float out_gain = 1.0f;
@@ -109,6 +122,20 @@ static void fir_design(void)
         fir_coeffs[n] /= sum;
     }
 }
+
+#ifdef AUDIO_DEEMPHASIS_US
+static void deemph_design(void)
+{
+    const float fs = (float)AUDIO_SAMPLE_RATE_HZ;
+    deemph_a = 1.0f - expf(-1.0f / (fs * DEEMPH_TAU_S));
+
+    /* |H(w)| = a / |1 - (1-a) e^-jw|; scale so |H| = 1 at the reference. */
+    const float b = 1.0f - deemph_a;
+    const float w = 2.0f * (float)M_PI * DEEMPH_REF_HZ / fs;
+    const float mag = deemph_a / sqrtf(1.0f - 2.0f * b * cosf(w) + b * b);
+    deemph_gain = 1.0f / mag;
+}
+#endif
 
 /* -------------------------------------------------------------------------- */
 /* Sample processing (DMA ISR context)                                        */
@@ -178,6 +205,11 @@ static void process_block(const volatile uint16_t *src)
         float y = acc - dc_x1 + DC_BLOCK_R * dc_y1;
         dc_x1 = acc;
         dc_y1 = y;
+
+#ifdef AUDIO_DEEMPHASIS_US
+        deemph_y += deemph_a * (y - deemph_y);
+        y = deemph_y * deemph_gain;
+#endif
 
 #ifdef AUDIO_TEST_TONE
         (void)y;
@@ -258,6 +290,9 @@ static void hw_start(void)
 void audio_adc_init(void)
 {
     fir_design();
+#ifdef AUDIO_DEEMPHASIS_US
+    deemph_design();
+#endif
 
     rcc_periph_clock_enable(ADC_GPIO_RCC);
     rcc_periph_clock_enable(RCC_ADC1);
@@ -318,6 +353,9 @@ void audio_adc_start(void)
     decim_phase = 0;
     dc_x1 = 0.0f;
     dc_y1 = 0.0f;
+#ifdef AUDIO_DEEMPHASIS_US
+    deemph_y = 0.0f;
+#endif
 #ifdef AUDIO_TEST_TONE
     tone_phase = 0.0f;
 #endif

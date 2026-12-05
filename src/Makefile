@@ -12,6 +12,13 @@ ifeq ($(TEST_TONE),1)
 TGT_CFLAGS += -DAUDIO_TEST_TONE
 endif
 
+# `make DEEMPHASIS_US=750` adds first-order de-emphasis with that time constant
+# (750 = narrowband FM voice, 50/75 = FM broadcast). Off by default.
+# Run `make clean` when changing it: objects do not depend on these flags.
+ifneq ($(DEEMPHASIS_US),)
+TGT_CFLAGS += -DAUDIO_DEEMPHASIS_US=$(DEEMPHASIS_US)
+endif
+
 # TODO - you will need to edit these two lines!
 DEVICE=STM32F411CE
 #OOCD_FILE = board/stm32f4discovery.cfg

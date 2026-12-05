@@ -1,5 +1,6 @@
 #include <stddef.h>
 #include <stdbool.h>
+#include <math.h>
 
 #include <libopencm3/stm32/gpio.h>
 #include <libopencm3/usb/usbd.h>
@@ -30,7 +31,7 @@ const struct usb_device_descriptor dev_descriptor = {
     .idVendor           = 0x1209, /* pid.codes community VID */
     .idProduct          = 0x0002, /* your PID */
     /* Bump when descriptors change: Windows caches them per VID/PID/bcdDevice. */
-    .bcdDevice          = 0x0101,
+    .bcdDevice          = 0x0102,
     .iManufacturer      = 1,
     .iProduct           = 2,
     .iSerialNumber       = 3,
@@ -61,13 +62,14 @@ static const uint8_t audio_ac_cs[] = {
     0x00,            /* iChannelNames */
     0x00,            /* iTerminal */
 
-    /* Feature Unit (no controls exposed) */
+    /* Feature Unit: master Mute + Volume. Windows expects a microphone to
+     * expose these; handled in audio_feature_unit_request(). */
     9,  USB_DT_CS_INTERFACE, USB_AUDIO_SUBTYPE_AC_FEATURE_UNIT,
     AUDIO_FEATURE_UNIT_ID,
     AUDIO_INPUT_TERM_ID,
     0x01,            /* bControlSize = 1 byte */
-    0x00,            /* bmaControls(0) */
-    0x00,            /* bmaControls(1) */
+    USB_AUDIO_FU_MUTE | USB_AUDIO_FU_VOLUME,   /* bmaControls(0): master */
+    0x00,            /* bmaControls(1): channel 1 */
     0x00,            /* iFeature */
 
     /* Output Terminal (USB Streaming) */
@@ -309,9 +311,111 @@ audio_get_config_descriptor(usbd_device *dev, struct usb_setup_data *req,
     return USBD_REQ_HANDLED;
 }
 
+/* -------------------------------------------------------------------------- */
+/* FEATURE UNIT CONTROLS (mute / volume)                                      */
+/* -------------------------------------------------------------------------- */
+
+/* UAC1 A.9 request codes and A.10.2 Feature Unit control selectors. */
+#define UAC1_SET_CUR            0x01
+#define UAC1_GET_CUR            0x81
+#define UAC1_GET_MIN            0x82
+#define UAC1_GET_MAX            0x83
+#define UAC1_GET_RES            0x84
+#define UAC1_FU_MUTE_CONTROL    0x01
+#define UAC1_FU_VOLUME_CONTROL  0x02
+
+/* Volume in 1/256 dB (UAC1 5.2.2.4.3.2). Applied digitally after the
+ * filter, so the host's slider really changes the recorded level. */
+#define VOLUME_DB(x)    ((int16_t)((x) * 256))
+#define VOLUME_MIN      VOLUME_DB(-40)
+#define VOLUME_MAX      VOLUME_DB(24)
+#define VOLUME_RES      VOLUME_DB(1)
+
+static bool fu_mute;
+static int16_t fu_volume = VOLUME_DB(0);
+
+static void fu_apply(void)
+{
+    float gain = fu_mute ? 0.0f
+                         : powf(10.0f, (float)fu_volume / (256.0f * 20.0f));
+    audio_adc_set_gain(gain);
+}
+
+static enum usbd_request_return_codes
+audio_feature_unit_request(usbd_device *dev, struct usb_setup_data *req,
+                           uint8_t **buf, uint16_t *len,
+                           usbd_control_complete_callback *complete)
+{
+    static uint8_t reply[2];
+    const uint8_t entity  = req->wIndex >> 8;
+    const uint8_t iface   = req->wIndex & 0xff;
+    const uint8_t control = req->wValue >> 8;
+    const uint8_t channel = req->wValue & 0xff;
+    int16_t value;
+
+    (void)dev;
+    (void)complete;
+
+    if (iface != IFACE_AUDIO_CONTROL || entity != AUDIO_FEATURE_UNIT_ID) {
+        return USBD_REQ_NEXT_CALLBACK;
+    }
+    if (channel != 0) {
+        return USBD_REQ_NOTSUPP;    /* controls are on the master channel */
+    }
+
+    if (control == UAC1_FU_MUTE_CONTROL) {
+        if (req->bRequest == UAC1_SET_CUR && *len >= 1) {
+            fu_mute = (*buf)[0] != 0;
+            fu_apply();
+            return USBD_REQ_HANDLED;
+        }
+        if (req->bRequest == UAC1_GET_CUR) {
+            reply[0] = fu_mute;
+            *buf = reply;
+            *len = 1;
+            return USBD_REQ_HANDLED;
+        }
+        return USBD_REQ_NOTSUPP;
+    }
+
+    if (control == UAC1_FU_VOLUME_CONTROL) {
+        switch (req->bRequest) {
+        case UAC1_SET_CUR:
+            if (*len < 2) {
+                return USBD_REQ_NOTSUPP;
+            }
+            value = (int16_t)((*buf)[0] | ((*buf)[1] << 8));
+            if (value < VOLUME_MIN) {
+                value = VOLUME_MIN;
+            }
+            if (value > VOLUME_MAX) {
+                value = VOLUME_MAX;
+            }
+            fu_volume = value;
+            fu_apply();
+            return USBD_REQ_HANDLED;
+        case UAC1_GET_CUR: value = fu_volume;  break;
+        case UAC1_GET_MIN: value = VOLUME_MIN; break;
+        case UAC1_GET_MAX: value = VOLUME_MAX; break;
+        case UAC1_GET_RES: value = VOLUME_RES; break;
+        default:
+            return USBD_REQ_NOTSUPP;
+        }
+        reply[0] = (uint8_t)((uint16_t)value & 0xff);
+        reply[1] = (uint8_t)((uint16_t)value >> 8);
+        *buf = reply;
+        if (*len > 2) {
+            *len = 2;
+        }
+        return USBD_REQ_HANDLED;
+    }
+
+    return USBD_REQ_NOTSUPP;
+}
+
 /* Must be called after usbd_init() and again after every SET_CONFIGURATION,
  * because libopencm3 clears user control callbacks at that point. */
-void usb_register_descriptor_handler(usbd_device *dev)
+void usb_register_audio_control_handlers(usbd_device *dev)
 {
     if (config_desc_len == 0) {
         build_config_descriptor();
@@ -320,6 +424,10 @@ void usb_register_descriptor_handler(usbd_device *dev)
         USB_REQ_TYPE_IN | USB_REQ_TYPE_STANDARD | USB_REQ_TYPE_DEVICE,
         USB_REQ_TYPE_DIRECTION | USB_REQ_TYPE_TYPE | USB_REQ_TYPE_RECIPIENT,
         audio_get_config_descriptor);
+    usbd_register_control_callback(dev,
+        USB_REQ_TYPE_CLASS | USB_REQ_TYPE_INTERFACE,
+        USB_REQ_TYPE_TYPE | USB_REQ_TYPE_RECIPIENT,
+        audio_feature_unit_request);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -487,5 +595,5 @@ void usb_set_config(usbd_device *usbd_dev, uint16_t wValue)
     usbd_register_sof_callback(usbd_dev, audio_sof_callback);
 
     /* libopencm3 flushed our control callbacks before calling us. */
-    usb_register_descriptor_handler(usbd_dev);
+    usb_register_audio_control_handlers(usbd_dev);
 }

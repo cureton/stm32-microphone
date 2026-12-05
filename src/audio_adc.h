@@ -47,6 +47,9 @@ void audio_adc_init(void);
 void audio_adc_start(void);
 void audio_adc_stop(void);
 
+/* Linear output gain applied after filtering (0 = mute, 1 = unity). */
+void audio_adc_set_gain(float gain);
+
 /* Number of 8 kHz samples waiting in the FIFO. */
 uint32_t audio_adc_available(void);
 

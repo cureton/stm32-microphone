@@ -91,7 +91,7 @@ arecord -D hw:Microphone -f S16_LE -r 8000 -c 1 -d 5 test.wav
 ```
 
 On Windows and macOS, select the device as the input in your sound settings.
-So far the firmware has only been tested on Linux.
+Tested on Linux and Windows. On Windows it appears under *Audio inputs and outputs* and can be selected as an input. macOS is untested.
 
 ## Debugging
 
@@ -112,7 +112,17 @@ gdb-multiarch -q src/microphone.elf \
 | `pkt_short` / `pkt_long` | 7- and 9-sample packets sent to correct clock drift |
 | `adc_min` / `adc_max` | Raw 12-bit ADC range since capture started (useful for setting input level) |
 
-If audio is too quiet or clips, adjust `ADC_TO_PCM_GAIN` in `src/audio_adc.c`.
+## Volume and mute
+
+The device exposes **Mute** and **Volume** controls (−40 dB to +24 dB in 1 dB steps), so the host's input-level slider works.
+They are applied digitally after filtering. On Linux they appear as `Mic Capture Switch` / `Mic Capture Volume`:
+
+```sh
+amixer -c Microphone -- sset Mic 0dB
+```
+
+Hosts choose their own default level when the device first appears (Linux's ALSA may pick +24 dB), so check the slider if a recording sounds too loud or noisy.
+If the analog signal itself is too weak or too strong, adjust `ADC_TO_PCM_GAIN` in `src/audio_adc.c`.
 
 ## Source layout
 
@@ -135,6 +145,9 @@ The firmware passes a size rounded up to whole words (`AUDIO_EP_FIFO_SIZE`) when
 UAC1 requires the audio data endpoint descriptor to be 9 bytes (the standard 7 plus `bRefresh` and `bSynchAddress`).
 libopencm3 only emits 7-byte endpoint descriptors. Linux accepts that, but Windows' `usbaudio.sys` is stricter.
 The firmware therefore builds the configuration descriptor itself, from the same structures libopencm3 uses, and serves it from a control-request callback
-(`usb_register_descriptor_handler()` in `src/usb_descriptors.c`).
+(`usb_register_audio_control_handlers()` in `src/usb_descriptors.c`).
+
+The Feature Unit's Mute and Volume controls are also there partly for Windows. With a Feature Unit that exposed no controls,
+Windows loaded the driver ("working properly") but created no recording device.
 
 If a Windows PC has seen an older build, it may have cached the old descriptors. `bcdDevice` is bumped whenever the descriptors change, but if in doubt, uninstall the device in Device Manager and plug it in again.

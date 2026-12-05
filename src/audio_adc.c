@@ -67,6 +67,9 @@ static unsigned decim_phase;
 
 static float dc_x1, dc_y1;
 
+/* Host-controlled gain (USB Feature Unit mute/volume), linear. */
+static volatile float out_gain = 1.0f;
+
 #ifdef AUDIO_TEST_TONE
 static float tone_phase;
 #endif
@@ -121,9 +124,8 @@ static void fifo_push(int16_t s)
     fifo_head = head + 1;
 }
 
-static int16_t to_pcm(float y)
+static int16_t clamp_pcm(float y)
 {
-    y *= ADC_TO_PCM_GAIN;
     if (y > 32767.0f) {
         return 32767;
     }
@@ -137,6 +139,7 @@ static void process_block(const volatile uint16_t *src)
 {
     uint16_t lo = audio_stats.adc_min;
     uint16_t hi = audio_stats.adc_max;
+    const float gain = out_gain;
 
     for (unsigned i = 0; i < ADC_HALF_SAMPLES; i++) {
         uint16_t raw = src[i];
@@ -175,15 +178,14 @@ static void process_block(const volatile uint16_t *src)
 
 #ifdef AUDIO_TEST_TONE
         (void)y;
-        (void)to_pcm;
-        fifo_push((int16_t)(sinf(tone_phase) * 30000.0f));
+        fifo_push(clamp_pcm(sinf(tone_phase) * 30000.0f * gain));
         tone_phase += 2.0f * (float)M_PI * TEST_TONE_HZ /
                       (float)AUDIO_SAMPLE_RATE_HZ;
         if (tone_phase >= 2.0f * (float)M_PI) {
             tone_phase -= 2.0f * (float)M_PI;
         }
 #else
-        fifo_push(to_pcm(y));
+        fifo_push(clamp_pcm(y * ADC_TO_PCM_GAIN * gain));
 #endif
         audio_stats.samples_out++;
     }
@@ -326,6 +328,11 @@ void audio_adc_start(void)
 void audio_adc_stop(void)
 {
     hw_stop();
+}
+
+void audio_adc_set_gain(float gain)
+{
+    out_gain = gain;
 }
 
 /* -------------------------------------------------------------------------- */

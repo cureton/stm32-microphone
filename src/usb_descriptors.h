@@ -19,5 +19,5 @@ extern const char *usb_strings[];
 /* Called from main.c after usbd_init() */
 void usb_set_config(usbd_device *dev, uint16_t wValue);
 void usb_set_unique_serial(void);
-void usb_register_descriptor_handler(usbd_device *dev);
+void usb_register_audio_control_handlers(usbd_device *dev);
 

@@ -31,7 +31,7 @@ const struct usb_device_descriptor dev_descriptor = {
     .idVendor           = 0x1209, /* pid.codes community VID */
     .idProduct          = 0x0002, /* your PID */
     /* Bump when descriptors change: Windows caches them per VID/PID/bcdDevice. */
-    .bcdDevice          = 0x0102,
+    .bcdDevice          = 0x0103,
     .iManufacturer      = 1,
     .iProduct           = 2,
     .iSerialNumber       = 3,

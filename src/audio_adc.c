@@ -30,16 +30,19 @@
 #define ADC_DMA_CHANNEL     DMA_SxCR_CHSEL_0
 #define ADC_DMA_IRQ         NVIC_DMA2_STREAM0_IRQ
 
-/* DMA ring: two halves of 2 ms each at 32 kHz -> 16 output samples/half. */
+/* DMA ring: two halves of 1 ms each at 64 kHz -> 16 output samples/half,
+ * one USB packet's worth per interrupt. */
 #define ADC_HALF_SAMPLES    64
 #define ADC_BUF_SAMPLES     (2 * ADC_HALF_SAMPLES)
 
 /* Anti-alias / decimation FIR (windowed sinc, Blackman), designed at init. */
 #define FIR_TAPS            95
-#define FIR_CUTOFF_HZ       3300.0f
+/* -6 dB point at 0.4125 x output rate (6.6 kHz at 16 kHz): -3 dB ~6.25 kHz,
+ * -60 dB just above the output Nyquist frequency. */
+#define FIR_CUTOFF_HZ       (0.4125f * (float)AUDIO_SAMPLE_RATE_HZ)
 
-/* DC blocker pole (~6 Hz corner at 8 kHz). */
-#define DC_BLOCK_R          0.995f
+/* DC blocker pole: ~6 Hz corner at 16 kHz. */
+#define DC_BLOCK_R          0.9975f
 
 /* 12-bit ADC -> 16-bit PCM. */
 #define ADC_MIDSCALE        2048.0f
@@ -272,7 +275,7 @@ void audio_adc_init(void)
     timer_set_master_mode(TIM2, TIM_CR2_MMS_UPDATE);
 
     /* ADC1: 96 MHz APB2 / 4 = 24 MHz ADCCLK (max 36 MHz).
-     * 84 + 12 cycles = 4 us per conversion, well inside the 31 us period. */
+     * 84 + 12 cycles = 4 us per conversion, well inside the 15.6 us period. */
     adc_power_off(ADC1);
     adc_set_clk_prescale(ADC_CCR_ADCPRE_BY4);
     adc_disable_scan_mode(ADC1);

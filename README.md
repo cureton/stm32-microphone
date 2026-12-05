@@ -5,10 +5,10 @@ Plug it into a computer and it shows up as a standard USB microphone. No drivers
 
 ![Mic preamp wired to PB1 on an STM32F411CE board, connected over USB to a host PC](docs/hardware.svg)
 
-- **Format:** 8 kHz, mono, 16-bit PCM
-- **Input:** PB1 (ADC1_IN9), sampled at 32 kHz (4× oversampled)
-- **Processing:** 95-tap FIR anti-alias filter, decimation by 4, DC blocker
-- **USB:** full-speed isochronous IN endpoint, asynchronous (sends 7/8/9 samples per frame to track clock drift)
+- **Format:** 16 kHz (wideband voice, audio up to ~6.3 kHz), mono, 16-bit PCM
+- **Input:** PB1 (ADC1_IN9), sampled at 64 kHz (4× oversampled)
+- **Processing:** 95-tap FIR anti-alias filter (−3 dB at 6.25 kHz), decimation by 4, DC blocker
+- **USB:** full-speed isochronous IN endpoint, asynchronous (sends 15/16/17 samples per frame to track clock drift)
 - **Built with:** [libopencm3](https://github.com/libopencm3/libopencm3), no vendor HAL
 
 ## How it works
@@ -16,15 +16,18 @@ Plug it into a computer and it shows up as a standard USB microphone. No drivers
 ```
 mic ─► preamp ─► PB1 ─► ADC1 ──DMA──► ring buffer ─► FIR + ÷4 + DC block ─► FIFO ─► USB iso IN
                          ▲                                                          (1 packet / ms)
-                    TIM2 @ 32 kHz
+                    TIM2 @ 64 kHz
 ```
 
-1. **TIM2** triggers **ADC1** at 32 kHz from the 25 MHz crystal (96 MHz system clock).
-2. **DMA2 Stream0** copies conversions into a circular buffer and interrupts on each half (every 2 ms).
+1. **TIM2** triggers **ADC1** at 64 kHz from the 25 MHz crystal (96 MHz system clock).
+2. **DMA2 Stream0** copies conversions into a circular buffer and interrupts on each half (every 1 ms, one packet's worth of output).
 3. The interrupt handler low-pass filters, keeps every 4th sample, removes the DC offset, and pushes 16-bit samples into a FIFO.
-4. On each USB frame, the IN-completion callback sends the next packet. The ADC clock and the host's USB clock differ slightly, so the packet carries 7, 8 or 9 samples to keep the FIFO near its target level (about 4 ms of latency).
+4. On each USB frame, the IN-completion callback sends the next packet. The ADC clock and the host's USB clock differ slightly, so the packet carries 15, 16 or 17 samples to keep the FIFO near its target level (about 4 ms of latency).
 
 Capture starts when the host opens the microphone and stops when it closes it.
+
+The sample rate is set by `AUDIO_SAMPLE_RATE_HZ` in `src/usb_audio_uac1.h`; the ADC rate, filter cutoff, packet sizes and
+latency target all follow from it.
 
 ## Hardware
 
@@ -87,11 +90,12 @@ On Linux:
 
 ```sh
 arecord -l                                            # find the card
-arecord -D hw:Microphone -f S16_LE -r 8000 -c 1 -d 5 test.wav
+arecord -D hw:Microphone -f S16_LE -r 16000 -c 1 -d 5 test.wav
 ```
 
 On Windows and macOS, select the device as the input in your sound settings.
-Tested on Linux and Windows. On Windows it appears under *Audio inputs and outputs* and can be selected as an input. macOS is untested.
+The 8 kHz version was tested on Linux and Windows; the 16 kHz version has so far been tested on Linux only.
+On Windows it appears under *Audio inputs and outputs* and can be selected as an input. macOS is untested.
 
 **Windows tips:**
 
@@ -113,10 +117,10 @@ gdb-multiarch -q src/microphone.elf \
 
 | Field | Meaning |
 |---|---|
-| `samples_out` | 8 kHz samples produced |
+| `samples_out` | Output samples produced |
 | `fifo_underruns` / `fifo_overruns` | FIFO ran empty / full (should stay 0) |
 | `adc_overruns` | ADC data lost because DMA fell behind (should stay 0) |
-| `pkt_short` / `pkt_long` | 7- and 9-sample packets sent to correct clock drift |
+| `pkt_short` / `pkt_long` | 15- and 17-sample packets sent to correct clock drift |
 | `adc_min` / `adc_max` | Raw 12-bit ADC range since capture started (useful for setting input level) |
 
 ## Volume and mute
@@ -128,7 +132,8 @@ They are applied digitally after filtering. On Linux they appear as `Mic Capture
 amixer -c Microphone -- sset Mic 0dB
 ```
 
-Hosts choose their own default level when the device first appears (Linux's ALSA may pick +24 dB), so check the slider if a recording sounds too loud or noisy.
+Hosts choose their own default level when the device first appears (Linux's ALSA may pick +24 dB, and resets it whenever the descriptors change),
+so check the slider if a recording sounds too loud or noisy. On Linux, `alsactl store` keeps the level across replugs.
 If the analog signal itself is too weak or too strong, adjust `ADC_TO_PCM_GAIN` in `src/audio_adc.c`.
 
 ## Source layout

@@ -109,7 +109,7 @@ arecord -D hw:Microphone -f S16_LE -r 16000 -c 1 -d 5 test.wav
 ```
 
 On Windows and macOS, select the device as the input in your sound settings.
-The 8 kHz version was tested on Linux and Windows; the 16 kHz version has so far been tested on Linux only.
+Tested on Linux and Windows 11.
 On Windows it appears under *Audio inputs and outputs* and can be selected as an input. macOS is untested.
 
 **Windows tips:**

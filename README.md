@@ -73,6 +73,20 @@ make -C src clean && make -C src TEST_TONE=1
 
 This replaces the ADC data with a 1 kHz sine. Timing still comes from the real TIM2/ADC/DMA, so everything except the analog input is tested.
 
+### De-emphasis (for pre-emphasised sources such as a radio mic)
+
+Some sources, such as radio hand microphones, boost treble by 6 dB/octave (pre-emphasis). To undo it in the firmware:
+
+```sh
+make -C src clean && make -C src DEEMPHASIS_US=750
+```
+
+This adds a first-order de-emphasis filter after decimation, with the given time constant in microseconds,
+normalised to 0 dB at 1 kHz. Use 750 µs for narrowband FM voice (corner 212 Hz), or 50 / 75 µs for FM broadcast.
+It is off unless `DEEMPHASIS_US` is set. With 750 µs at 16 kHz it follows the ideal curve within 0.5 dB up to 3 kHz,
+cutting slightly less than the ideal above that (about 2 dB less at 6 kHz).
+Low frequencies are boosted by up to about 13.6 dB relative to 1 kHz, so leave some headroom in the analog input.
+
 ## Flashing
 
 With an ST-Link connected to the SWD pins:

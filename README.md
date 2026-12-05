@@ -150,11 +150,13 @@ The firmware passes a size rounded up to whole words (`AUDIO_EP_FIFO_SIZE`) when
 ### Note on UAC1 endpoint descriptors
 
 UAC1 requires the audio data endpoint descriptor to be 9 bytes (the standard 7 plus `bRefresh` and `bSynchAddress`).
-libopencm3 only emits 7-byte endpoint descriptors. Linux accepts that, but Windows' `usbaudio.sys` is stricter.
-The firmware therefore builds the configuration descriptor itself, from the same structures libopencm3 uses, and serves it from a control-request callback
-(`usb_register_audio_control_handlers()` in `src/usb_descriptors.c`).
+libopencm3 only emits 7-byte endpoint descriptors. In testing, both Linux and Windows accepted the 7-byte form,
+but the firmware follows the spec anyway: it builds the configuration descriptor itself, from the same structures libopencm3 uses,
+and serves it from a control-request callback (`usb_register_audio_control_handlers()` in `src/usb_descriptors.c`).
 
-The Feature Unit's Mute and Volume controls are also there partly for Windows. With a Feature Unit that exposed no controls,
-Windows loaded the driver ("working properly") but created no recording device.
+### Why the Feature Unit has Mute and Volume
+
+Windows needs them. With a Feature Unit that exposed no controls, Windows loaded the driver ("working properly")
+but created no recording device. Adding Mute and Volume fixed that.
 
 If a Windows PC has seen an older build, it may have cached the old descriptors. `bcdDevice` is bumped whenever the descriptors change, but if in doubt, uninstall the device in Device Manager and plug it in again.

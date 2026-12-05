@@ -66,6 +66,8 @@ static void usb_setup(void)
                        sizeof(control_buffer));
 
     usbd_register_set_config_callback(usbdev, usb_set_config);
+    /* Serve the config descriptor with UAC1-compliant 9-byte endpoints. */
+    usb_register_descriptor_handler(usbdev);
 }
 
 /* -------------------------------------------------------------------------- */

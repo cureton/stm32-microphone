@@ -129,3 +129,12 @@ If audio is too quiet or clips, adjust `ADC_TO_PCM_GAIN` in `src/audio_adc.c`.
 libopencm3's DWC (OTG FS) driver allocates an IN endpoint's TX FIFO as `max_size / 4` words, **rounding down**.
 With 18-byte (9-sample) packets that gives a 16-byte FIFO, and the first long packet corrupts the stream.
 The firmware passes a size rounded up to whole words (`AUDIO_EP_FIFO_SIZE`) when it sets up the endpoint.
+
+### Note on UAC1 endpoint descriptors
+
+UAC1 requires the audio data endpoint descriptor to be 9 bytes (the standard 7 plus `bRefresh` and `bSynchAddress`).
+libopencm3 only emits 7-byte endpoint descriptors. Linux accepts that, but Windows' `usbaudio.sys` is stricter.
+The firmware therefore builds the configuration descriptor itself, from the same structures libopencm3 uses, and serves it from a control-request callback
+(`usb_register_descriptor_handler()` in `src/usb_descriptors.c`).
+
+If a Windows PC has seen an older build, it may have cached the old descriptors. `bcdDevice` is bumped whenever the descriptors change, but if in doubt, uninstall the device in Device Manager and plug it in again.

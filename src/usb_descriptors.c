@@ -29,7 +29,8 @@ const struct usb_device_descriptor dev_descriptor = {
     .bMaxPacketSize0    = 64,
     .idVendor           = 0x1209, /* pid.codes community VID */
     .idProduct          = 0x0002, /* your PID */
-    .bcdDevice          = 0x0100,
+    /* Bump when descriptors change: Windows caches them per VID/PID/bcdDevice. */
+    .bcdDevice          = 0x0101,
     .iManufacturer      = 1,
     .iProduct           = 2,
     .iSerialNumber       = 3,
@@ -207,6 +208,121 @@ const struct usb_config_descriptor config_descriptor = {
 };
 
 /* -------------------------------------------------------------------------- */
+/* CONFIG DESCRIPTOR SERIALISATION (UAC1 9-byte endpoints)                    */
+/* -------------------------------------------------------------------------- */
+
+/*
+ * UAC1 (section 4.6.1.1) requires the standard isochronous audio data
+ * endpoint descriptor to be 9 bytes: the usual 7 plus bRefresh and
+ * bSynchAddress. libopencm3's struct usb_endpoint_descriptor is fixed at
+ * 7 bytes and its GET_DESCRIPTOR handler copies only that much. Linux
+ * tolerates this; Windows' usbaudio.sys is stricter.
+ *
+ * So we serialise the configuration ourselves from the same structures
+ * libopencm3 uses (one source of truth), widen endpoints that belong to
+ * audio-class interfaces, and answer GET_DESCRIPTOR(CONFIGURATION) from a
+ * control callback, which libopencm3 consults before its own handler.
+ */
+
+#define UAC1_ENDPOINT_SIZE 9
+
+static uint8_t config_desc_buf[128];
+static uint16_t config_desc_len;
+
+static bool desc_append(uint16_t *pos, const void *src, uint16_t n)
+{
+    if (*pos + n > sizeof(config_desc_buf)) {
+        return false;
+    }
+    const uint8_t *s = src;
+    for (uint16_t i = 0; i < n; i++) {
+        config_desc_buf[*pos + i] = s[i];
+    }
+    *pos += n;
+    return true;
+}
+
+static void build_config_descriptor(void)
+{
+    const struct usb_config_descriptor *cfg = &config_descriptor;
+    uint16_t pos = 0;
+    bool ok = desc_append(&pos, cfg, USB_DT_CONFIGURATION_SIZE);
+
+    for (unsigned i = 0; ok && i < cfg->bNumInterfaces; i++) {
+        const struct usb_interface *itf = &cfg->interface[i];
+
+        if (itf->iface_assoc) {
+            ok = desc_append(&pos, itf->iface_assoc, itf->iface_assoc->bLength);
+        }
+
+        for (unsigned j = 0; ok && j < itf->num_altsetting; j++) {
+            const struct usb_interface_descriptor *alt = &itf->altsetting[j];
+
+            ok = desc_append(&pos, alt, USB_DT_INTERFACE_SIZE) &&
+                 desc_append(&pos, alt->extra, (uint16_t)alt->extralen);
+
+            for (unsigned k = 0; ok && k < alt->bNumEndpoints; k++) {
+                const struct usb_endpoint_descriptor *ep = &alt->endpoint[k];
+                uint16_t ep_start = pos;
+
+                ok = desc_append(&pos, ep, USB_DT_ENDPOINT_SIZE);
+                if (ok && alt->bInterfaceClass == USB_CLASS_AUDIO) {
+                    const uint8_t sync[2] = {
+                        0x00,   /* bRefresh: must be 0 for data endpoints */
+                        0x00,   /* bSynchAddress: async IN needs no sync EP */
+                    };
+                    ok = desc_append(&pos, sync, sizeof(sync));
+                    config_desc_buf[ep_start] = UAC1_ENDPOINT_SIZE;
+                }
+                ok = ok && desc_append(&pos, ep->extra, (uint16_t)ep->extralen);
+            }
+        }
+    }
+
+    /* A buffer overflow here is a build-time mistake: fail loudly. */
+    while (!ok) {
+    }
+
+    config_desc_buf[2] = (uint8_t)(pos & 0xff);    /* wTotalLength */
+    config_desc_buf[3] = (uint8_t)(pos >> 8);
+    config_desc_len = pos;
+}
+
+static enum usbd_request_return_codes
+audio_get_config_descriptor(usbd_device *dev, struct usb_setup_data *req,
+                            uint8_t **buf, uint16_t *len,
+                            usbd_control_complete_callback *complete)
+{
+    (void)dev;
+    (void)complete;
+
+    if (req->bRequest != USB_REQ_GET_DESCRIPTOR ||
+        (req->wValue >> 8) != USB_DT_CONFIGURATION ||
+        (req->wValue & 0xff) != 0) {
+        return USBD_REQ_NEXT_CALLBACK;
+    }
+
+    *buf = config_desc_buf;
+    if (*len > config_desc_len) {
+        *len = config_desc_len;
+    }
+    return USBD_REQ_HANDLED;
+}
+
+/* Must be called after usbd_init() and again after every SET_CONFIGURATION,
+ * because libopencm3 clears user control callbacks at that point. */
+void usb_register_descriptor_handler(usbd_device *dev)
+{
+    if (config_desc_len == 0) {
+        build_config_descriptor();
+    }
+    usbd_register_control_callback(dev,
+        USB_REQ_TYPE_IN | USB_REQ_TYPE_STANDARD | USB_REQ_TYPE_DEVICE,
+        USB_REQ_TYPE_DIRECTION | USB_REQ_TYPE_TYPE | USB_REQ_TYPE_RECIPIENT,
+        audio_get_config_descriptor);
+}
+
+/* -------------------------------------------------------------------------- */
 /* STRING DESCRIPTORS                                                         */
 /* -------------------------------------------------------------------------- */
 
@@ -369,4 +485,7 @@ void usb_set_config(usbd_device *usbd_dev, uint16_t wValue)
 
     usbd_register_set_altsetting_callback(usbd_dev, audio_set_interface);
     usbd_register_sof_callback(usbd_dev, audio_sof_callback);
+
+    /* libopencm3 flushed our control callbacks before calling us. */
+    usb_register_descriptor_handler(usbd_dev);
 }

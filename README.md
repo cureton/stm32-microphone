@@ -93,6 +93,13 @@ arecord -D hw:Microphone -f S16_LE -r 8000 -c 1 -d 5 test.wav
 On Windows and macOS, select the device as the input in your sound settings.
 Tested on Linux and Windows. On Windows it appears under *Audio inputs and outputs* and can be selected as an input. macOS is untested.
 
+**Windows tips:**
+
+- **Hear it live:** run `mmsys.cpl` → *Recording* → the microphone → *Properties* → *Listen* → tick *Listen to this device*.
+- **Test tone sounds faint or muffled:** turn off audio enhancements (*Properties* → *Advanced* → untick *Enable audio enhancements*,
+  or *Settings → System → Sound →* the microphone → *Audio enhancements: Off*). Windows' noise suppression treats a steady tone as noise and removes most of it.
+  Enhancements are fine to turn back on for speech.
+
 ## Debugging
 
 The firmware keeps counters in a global `audio_stats` struct that you can read from GDB while it runs:

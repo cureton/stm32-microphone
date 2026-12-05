@@ -27,6 +27,14 @@ ifeq ($(PTT_BUTTON),1)
 TGT_CFLAGS += -DPTT_BUTTON
 endif
 
+# USB Audio Class version: 2 (default) or 1 (`make UAC_VERSION=1`).
+# Windows' UAC2 driver acts on mute change notifications (the PTT button);
+# its UAC1 driver ignores them. `make clean` when changing.
+UAC_VERSION ?= 2
+ifeq ($(UAC_VERSION),2)
+TGT_CFLAGS += -DAUDIO_UAC2
+endif
+
 # TODO - you will need to edit these two lines!
 DEVICE=STM32F411CE
 #OOCD_FILE = board/stm32f4discovery.cfg

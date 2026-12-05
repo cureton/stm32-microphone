@@ -9,6 +9,9 @@
 #include <libopencm3/stm32/desig.h> // For getting device uniq id -> usb serial
 
 #include "usb_audio_uac1.h"
+#ifdef AUDIO_UAC2
+#include "usb_audio_uac2.h"
+#endif
 #include "usb_descriptors.h"
 
 #include "audio_ep_next_frame.h"
@@ -24,19 +27,128 @@ const struct usb_device_descriptor dev_descriptor = {
     .bLength            = USB_DT_DEVICE_SIZE,
     .bDescriptorType    = USB_DT_DEVICE,
     .bcdUSB             = 0x0200,
+#ifdef AUDIO_UAC2
+    /* UAC2 functions are grouped by an Interface Association descriptor;
+     * these class codes tell the host to look for it. */
+    .bDeviceClass       = 0xEF,   /* Miscellaneous */
+    .bDeviceSubClass    = 0x02,   /* Common Class */
+    .bDeviceProtocol    = 0x01,   /* Interface Association */
+#else
     .bDeviceClass       = 0,      /* class at interface level */
     .bDeviceSubClass    = 0,
     .bDeviceProtocol    = 0,
+#endif
     .bMaxPacketSize0    = 64,
     .idVendor           = 0x1209, /* pid.codes community VID */
     .idProduct          = 0x0002, /* your PID */
     /* Bump when descriptors change: Windows caches them per VID/PID/bcdDevice. */
+#ifdef AUDIO_UAC2
+    .bcdDevice          = 0x0204,
+#else
     .bcdDevice          = 0x0104,
+#endif
     .iManufacturer      = 1,
     .iProduct           = 2,
     .iSerialNumber       = 3,
     .bNumConfigurations = 1,
 };
+
+#ifdef AUDIO_UAC2
+
+/* -------------------------------------------------------------------------- */
+/* AUDIO CONTROL (AC) CLASS-SPECIFIC BLOCK (UAC2)                             */
+/* -------------------------------------------------------------------------- */
+
+/* Topology: Clock Source -> (clocks) IT and OT; IT -> FU -> OT. */
+#define AUDIO_AC_CS_TOTAL_LEN   (9 + 8 + 17 + 14 + 12)
+
+static const uint8_t audio_ac_cs[] = {
+    /* Class-specific AC Interface Header (4.7.2) */
+    9,  USB_DT_CS_INTERFACE, USB_AUDIO_SUBTYPE_AC_HEADER,
+    (UAC2_BCD_ADC_2_00 & 0xFF), (UAC2_BCD_ADC_2_00 >> 8),
+    UAC2_CATEGORY_MICROPHONE,
+    (AUDIO_AC_CS_TOTAL_LEN & 0xFF), (AUDIO_AC_CS_TOTAL_LEN >> 8),
+    0x00,            /* bmControls: no latency control */
+
+    /* Clock Source (4.7.2.1): internal fixed clock at AUDIO_SAMPLE_RATE_HZ */
+    8,  USB_DT_CS_INTERFACE, UAC2_SUBTYPE_AC_CLOCK_SOURCE,
+    AUDIO_CLOCK_SOURCE_ID,
+    UAC2_CLOCK_INTERNAL_FIXED,
+    (UAC2_CTRL_RO << 0) | (UAC2_CTRL_RO << 2),  /* freq RO, validity RO */
+    0x00,            /* bAssocTerminal */
+    0x00,            /* iClockSource */
+
+    /* Input Terminal (Microphone) (4.7.2.4) */
+    17, USB_DT_CS_INTERFACE, USB_AUDIO_SUBTYPE_AC_INPUT_TERMINAL,
+    AUDIO_INPUT_TERM_ID,
+    (USB_AUDIO_TERMINAL_MICROPHONE & 0xFF),
+    (USB_AUDIO_TERMINAL_MICROPHONE >> 8),
+    0x00,            /* bAssocTerminal */
+    AUDIO_CLOCK_SOURCE_ID,
+    AUDIO_NUM_CHANNELS,
+    0x00, 0x00, 0x00, 0x00,  /* bmChannelConfig: mono, no position */
+    0x00,            /* iChannelNames */
+    0x00, 0x00,      /* bmControls */
+    0x00,            /* iTerminal */
+
+    /* Feature Unit (4.7.2.8): master Mute + Volume, host programmable */
+    14, USB_DT_CS_INTERFACE, USB_AUDIO_SUBTYPE_AC_FEATURE_UNIT,
+    AUDIO_FEATURE_UNIT_ID,
+    AUDIO_INPUT_TERM_ID,
+    (UAC2_CTRL_RW << 0) | (UAC2_CTRL_RW << 2), 0x00, 0x00, 0x00, /* master */
+    0x00, 0x00, 0x00, 0x00,  /* channel 1 */
+    0x00,            /* iFeature */
+
+    /* Output Terminal (USB Streaming) (4.7.2.5) */
+    12, USB_DT_CS_INTERFACE, USB_AUDIO_SUBTYPE_AC_OUTPUT_TERMINAL,
+    AUDIO_OUTPUT_TERM_ID,
+    (USB_AUDIO_TERMINAL_STREAMING & 0xFF),
+    (USB_AUDIO_TERMINAL_STREAMING >> 8),
+    0x00,            /* bAssocTerminal */
+    AUDIO_FEATURE_UNIT_ID,
+    AUDIO_CLOCK_SOURCE_ID,
+    0x00, 0x00,      /* bmControls */
+    0x00             /* iTerminal */
+};
+_Static_assert(sizeof(audio_ac_cs) == AUDIO_AC_CS_TOTAL_LEN,
+               "AC header wTotalLength out of date");
+
+/* -------------------------------------------------------------------------- */
+/* AUDIO STREAMING (AS) ALT 1: GENERAL + FORMAT (UAC2)                        */
+/* -------------------------------------------------------------------------- */
+
+static const uint8_t audio_as_alt1_cs[] = {
+    /* AS General (4.9.2) */
+    16, USB_DT_CS_INTERFACE, USB_AUDIO_SUBTYPE_AS_GENERAL,
+    AUDIO_OUTPUT_TERM_ID,        /* bTerminalLink */
+    0x00,                        /* bmControls */
+    USB_AUDIO_FORMAT_TYPE_I,
+    0x01, 0x00, 0x00, 0x00,      /* bmFormats: PCM */
+    AUDIO_NUM_CHANNELS,
+    0x00, 0x00, 0x00, 0x00,      /* bmChannelConfig */
+    0x00,                        /* iChannelNames */
+
+    /* Type I Format (Frmts20 2.3.1.6): sample rate comes from the clock */
+    6,  USB_DT_CS_INTERFACE, USB_AUDIO_SUBTYPE_AS_FORMAT_TYPE,
+    USB_AUDIO_FORMAT_TYPE_I,
+    AUDIO_BYTES_PER_SAMPLE,      /* bSubslotSize */
+    AUDIO_BITS_PER_SAMPLE,       /* bBitResolution */
+};
+
+/* -------------------------------------------------------------------------- */
+/* ISOCHRONOUS ENDPOINT (DATA EP + CS EP)                                     */
+/* -------------------------------------------------------------------------- */
+
+static const uint8_t audio_cs_ep[] = {
+    /* Class-specific AS Isochronous Audio Data Endpoint (4.10.1.2) */
+    8,  USB_DT_CS_ENDPOINT, USB_AUDIO_SUBTYPE_EP_GENERAL,
+    0x00, /* bmAttributes: MaxPacketsOnly = 0 */
+    0x00, /* bmControls */
+    0x00, /* bLockDelayUnits */
+    0x00, 0x00 /* wLockDelay */
+};
+
+#else /* UAC1 */
 
 /* -------------------------------------------------------------------------- */
 /* AUDIO CONTROL (AC) CLASS-SPECIFIC BLOCK                                    */
@@ -63,7 +175,7 @@ static const uint8_t audio_ac_cs[] = {
     0x00,            /* iTerminal */
 
     /* Feature Unit: master Mute + Volume. Windows expects a microphone to
-     * expose these; handled in audio_feature_unit_request(). */
+     * expose these; handled in audio_class_request(). */
     9,  USB_DT_CS_INTERFACE, USB_AUDIO_SUBTYPE_AC_FEATURE_UNIT,
     AUDIO_FEATURE_UNIT_ID,
     AUDIO_INPUT_TERM_ID,
@@ -117,6 +229,8 @@ static const uint8_t audio_cs_ep[] = {
     0x00, 0x00 /* wLockDelay */
 };
 
+#endif /* AUDIO_UAC2 */
+
 static const struct usb_endpoint_descriptor audio_iso_ep[] = { {
     .bLength          = USB_DT_ENDPOINT_SIZE,
     .bDescriptorType  = USB_DT_ENDPOINT,
@@ -132,19 +246,27 @@ static const struct usb_endpoint_descriptor audio_iso_ep[] = { {
 } };
 
 /* -------------------------------------------------------------------------- */
-/* AUDIO CONTROL STATUS INTERRUPT ENDPOINT (UAC1 4.4.2.1)                     */
+/* AUDIO CONTROL STATUS INTERRUPT ENDPOINT (UAC1 4.4.2.1, UAC2 4.8.2.2)      */
 /* -------------------------------------------------------------------------- */
+
+#ifdef AUDIO_UAC2
+#define AUDIO_STATUS_MSG_SIZE   UAC2_INTERRUPT_MSG_SIZE
+#define AUDIO_IF_PROTOCOL       UAC2_PROTOCOL
+#else
+#define AUDIO_STATUS_MSG_SIZE   USB_AUDIO_STATUS_WORD_SIZE
+#define AUDIO_IF_PROTOCOL       0x00
+#endif
 
 /* Lets the device tell the host that a control changed on its own (here: the
  * PTT button flipping Feature Unit mute). The host then re-reads the control
- * with GET_CUR. Widened to 9 bytes by build_config_descriptor() like every
- * other audio-class endpoint. */
+ * with GET_CUR. In UAC1 builds it is widened to 9 bytes by
+ * build_config_descriptor() like every other audio-class endpoint. */
 static const struct usb_endpoint_descriptor audio_status_ep[] = { {
     .bLength          = USB_DT_ENDPOINT_SIZE,
     .bDescriptorType  = USB_DT_ENDPOINT,
     .bEndpointAddress = EP_AUDIO_STATUS,  /* 0x82 */
     .bmAttributes     = USB_ENDPOINT_ATTR_INTERRUPT,
-    .wMaxPacketSize   = USB_AUDIO_STATUS_WORD_SIZE,
+    .wMaxPacketSize   = AUDIO_STATUS_MSG_SIZE,
     .bInterval        = 10,               /* ms */
     .extra            = NULL,
     .extralen         = 0,
@@ -152,7 +274,7 @@ static const struct usb_endpoint_descriptor audio_status_ep[] = { {
 
 /* libopencm3's DWC driver sizes the TX FIFO as max_size / 4 words (rounding
  * down), so a 2-byte packet would get no FIFO at all. Round up to a word. */
-#define AUDIO_STATUS_FIFO_SIZE  ((USB_AUDIO_STATUS_WORD_SIZE + 3) & ~3)
+#define AUDIO_STATUS_FIFO_SIZE  ((AUDIO_STATUS_MSG_SIZE + 3) & ~3)
 
 /* -------------------------------------------------------------------------- */
 /* INTERFACES                                                                 */
@@ -166,7 +288,7 @@ static const struct usb_interface_descriptor audio_ac_iface[] = { {
     .bNumEndpoints       = 1,
     .bInterfaceClass     = USB_CLASS_AUDIO,
     .bInterfaceSubClass  = USB_AUDIO_SUBCLASS_AUDIOCONTROL,
-    .bInterfaceProtocol  = 0,
+    .bInterfaceProtocol  = AUDIO_IF_PROTOCOL,
     .iInterface          = 0,
     .endpoint            = audio_status_ep,
     .extra               = audio_ac_cs,
@@ -182,7 +304,7 @@ static const struct usb_interface_descriptor audio_as_iface[] = {
         .bNumEndpoints       = 0,
         .bInterfaceClass     = USB_CLASS_AUDIO,
         .bInterfaceSubClass  = USB_AUDIO_SUBCLASS_AUDIOSTREAMING,
-        .bInterfaceProtocol  = 0,
+        .bInterfaceProtocol  = AUDIO_IF_PROTOCOL,
         .iInterface          = 0,
         .endpoint            = NULL,
         .extra               = NULL,
@@ -196,7 +318,7 @@ static const struct usb_interface_descriptor audio_as_iface[] = {
         .bNumEndpoints       = 1,
         .bInterfaceClass     = USB_CLASS_AUDIO,
         .bInterfaceSubClass  = USB_AUDIO_SUBCLASS_AUDIOSTREAMING,
-        .bInterfaceProtocol  = 0,
+        .bInterfaceProtocol  = AUDIO_IF_PROTOCOL,
         .iInterface          = 0,
         .endpoint            = audio_iso_ep,
         .extra               = audio_as_alt1_cs,
@@ -204,8 +326,24 @@ static const struct usb_interface_descriptor audio_as_iface[] = {
     }
 };
 
+#ifdef AUDIO_UAC2
+static const struct usb_iface_assoc_descriptor audio_iad = {
+    .bLength           = USB_DT_INTERFACE_ASSOCIATION_SIZE,
+    .bDescriptorType   = USB_DT_INTERFACE_ASSOCIATION,
+    .bFirstInterface   = IFACE_AUDIO_CONTROL,
+    .bInterfaceCount   = 2,
+    .bFunctionClass    = USB_CLASS_AUDIO,
+    .bFunctionSubClass = UAC2_FUNCTION_SUBCLASS_UNDEFINED,
+    .bFunctionProtocol = UAC2_PROTOCOL,
+    .iFunction         = 0,
+};
+#endif
+
 static const struct usb_interface interfaces[] = {
     {
+#ifdef AUDIO_UAC2
+        .iface_assoc    = &audio_iad,
+#endif
         .num_altsetting = 1,
         .altsetting     = audio_ac_iface,
     },
@@ -251,7 +389,13 @@ const struct usb_config_descriptor config_descriptor = {
 
 #define UAC1_ENDPOINT_SIZE 9
 
-static uint8_t config_desc_buf[160];
+#ifdef AUDIO_UAC2
+#define AUDIO_IS_UAC2 1
+#else
+#define AUDIO_IS_UAC2 0
+#endif
+
+static uint8_t config_desc_buf[192];
 static uint16_t config_desc_len;
 
 static bool desc_append(uint16_t *pos, const void *src, uint16_t n)
@@ -291,7 +435,9 @@ static void build_config_descriptor(void)
                 uint16_t ep_start = pos;
 
                 ok = desc_append(&pos, ep, USB_DT_ENDPOINT_SIZE);
-                if (ok && alt->bInterfaceClass == USB_CLASS_AUDIO) {
+                /* UAC2 uses standard 7-byte endpoint descriptors. */
+                if (ok && !AUDIO_IS_UAC2 &&
+                    alt->bInterfaceClass == USB_CLASS_AUDIO) {
                     const uint8_t sync[2] = {
                         0x00,   /* bRefresh: must be 0 for data endpoints */
                         0x00,   /* bSynchAddress: async IN needs no sync EP */
@@ -347,7 +493,7 @@ audio_get_config_descriptor(usbd_device *dev, struct usb_setup_data *req,
 #define UAC1_FU_MUTE_CONTROL    0x01
 #define UAC1_FU_VOLUME_CONTROL  0x02
 
-/* Volume in 1/256 dB (UAC1 5.2.2.4.3.2). Applied digitally after the
+/* Volume in 1/256 dB (UAC1 5.2.2.4.3.2, UAC2 5.2.5.7.2). Applied digitally after the
  * filter, so the host's slider really changes the recorded level. */
 #define VOLUME_DB(x)    ((int16_t)((x) * 256))
 #define VOLUME_MIN      VOLUME_DB(-40)
@@ -382,16 +528,173 @@ static void fu_apply(void)
     audio_adc_set_gain(gain);
 }
 
-static enum usbd_request_return_codes
-audio_feature_unit_request(usbd_device *dev, struct usb_setup_data *req,
-                           uint8_t **buf, uint16_t *len,
-                           usbd_control_complete_callback *complete)
+/* Host asked to change mute. If the device owns mute (PTT) and disagrees,
+ * acknowledge but keep the device's state and make the host re-read it. */
+static void fu_host_set_mute(bool requested)
 {
-    static uint8_t reply[2];
+    if (device_owns_mute && requested != fu_mute) {
+        audio_mute_overrides++;
+        status_holdoff = STATUS_OVERRIDE_HOLDOFF_MS;
+        status_pending = true;
+        return;
+    }
+    fu_mute = requested;
+    fu_apply();
+}
+
+static void fu_host_set_volume(int16_t value)
+{
+    if (value < VOLUME_MIN) {
+        value = VOLUME_MIN;
+    }
+    if (value > VOLUME_MAX) {
+        value = VOLUME_MAX;
+    }
+    fu_volume = value;
+    fu_apply();
+}
+
+static void put_le16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xff);
+    p[1] = (uint8_t)(v >> 8);
+}
+
+#ifdef AUDIO_UAC2
+static void put_le32(uint8_t *p, uint32_t v)
+{
+    put_le16(p, (uint16_t)(v & 0xffff));
+    put_le16(p + 2, (uint16_t)(v >> 16));
+}
+#endif
+
+/* Answer a GET request, truncated to the host's wLength. */
+static enum usbd_request_return_codes
+reply_data(uint8_t **buf, uint16_t *len, const uint8_t *src, uint16_t n)
+{
+    static uint8_t reply[16];
+
+    for (uint16_t i = 0; i < n && i < sizeof(reply); i++) {
+        reply[i] = src[i];
+    }
+    *buf = reply;
+    if (*len > n) {
+        *len = n;
+    }
+    return USBD_REQ_HANDLED;
+}
+
+#ifdef AUDIO_UAC2
+
+/* UAC2 (5.2): bRequest is CUR or RANGE, direction from bmRequestType;
+ * wValue = control selector << 8 | channel, wIndex = entity << 8 | iface. */
+static enum usbd_request_return_codes
+audio_class_request(usbd_device *dev, struct usb_setup_data *req,
+                    uint8_t **buf, uint16_t *len,
+                    usbd_control_complete_callback *complete)
+{
     const uint8_t entity  = req->wIndex >> 8;
     const uint8_t iface   = req->wIndex & 0xff;
     const uint8_t control = req->wValue >> 8;
     const uint8_t channel = req->wValue & 0xff;
+    const bool get = (req->bmRequestType & USB_REQ_TYPE_IN) != 0;
+    uint8_t d[14];
+
+    (void)dev;
+    (void)complete;
+
+    if (iface != IFACE_AUDIO_CONTROL) {
+        return USBD_REQ_NEXT_CALLBACK;
+    }
+
+    if (entity == AUDIO_CLOCK_SOURCE_ID) {
+        if (control == UAC2_CS_SAM_FREQ_CONTROL) {
+            if (req->bRequest == UAC2_REQ_CUR && get) {
+                put_le32(d, AUDIO_SAMPLE_RATE_HZ);
+                return reply_data(buf, len, d, 4);
+            }
+            if (req->bRequest == UAC2_REQ_CUR) {
+                /* Fixed clock: accept only the rate we run at. */
+                if (*len >= 4 &&
+                    ((*buf)[0] | ((*buf)[1] << 8) | ((uint32_t)(*buf)[2] << 16) |
+                     ((uint32_t)(*buf)[3] << 24)) == AUDIO_SAMPLE_RATE_HZ) {
+                    return USBD_REQ_HANDLED;
+                }
+                return USBD_REQ_NOTSUPP;
+            }
+            if (req->bRequest == UAC2_REQ_RANGE && get) {
+                put_le16(d, 1);                         /* wNumSubRanges */
+                put_le32(d + 2, AUDIO_SAMPLE_RATE_HZ);  /* dMIN */
+                put_le32(d + 6, AUDIO_SAMPLE_RATE_HZ);  /* dMAX */
+                put_le32(d + 10, 0);                    /* dRES */
+                return reply_data(buf, len, d, 14);
+            }
+        }
+        if (control == UAC2_CS_CLOCK_VALID_CONTROL &&
+            req->bRequest == UAC2_REQ_CUR && get) {
+            d[0] = 1;
+            return reply_data(buf, len, d, 1);
+        }
+        return USBD_REQ_NOTSUPP;
+    }
+
+    if (entity != AUDIO_FEATURE_UNIT_ID) {
+        return USBD_REQ_NEXT_CALLBACK;
+    }
+    if (channel != 0) {
+        return USBD_REQ_NOTSUPP;    /* controls are on the master channel */
+    }
+
+    if (control == UAC2_FU_MUTE_CONTROL && req->bRequest == UAC2_REQ_CUR) {
+        if (get) {
+            d[0] = fu_mute;
+            return reply_data(buf, len, d, 1);
+        }
+        if (*len < 1) {
+            return USBD_REQ_NOTSUPP;
+        }
+        fu_host_set_mute((*buf)[0] != 0);
+        return USBD_REQ_HANDLED;
+    }
+
+    if (control == UAC2_FU_VOLUME_CONTROL) {
+        if (req->bRequest == UAC2_REQ_CUR && get) {
+            put_le16(d, (uint16_t)fu_volume);
+            return reply_data(buf, len, d, 2);
+        }
+        if (req->bRequest == UAC2_REQ_CUR) {
+            if (*len < 2) {
+                return USBD_REQ_NOTSUPP;
+            }
+            fu_host_set_volume((int16_t)((*buf)[0] | ((*buf)[1] << 8)));
+            return USBD_REQ_HANDLED;
+        }
+        if (req->bRequest == UAC2_REQ_RANGE && get) {
+            put_le16(d, 1);                             /* wNumSubRanges */
+            put_le16(d + 2, (uint16_t)VOLUME_MIN);
+            put_le16(d + 4, (uint16_t)VOLUME_MAX);
+            put_le16(d + 6, (uint16_t)VOLUME_RES);
+            return reply_data(buf, len, d, 8);
+        }
+    }
+
+    return USBD_REQ_NOTSUPP;
+}
+
+#else /* UAC1 */
+
+/* UAC1 (5.2.1): SET_CUR / GET_CUR / GET_MIN / GET_MAX / GET_RES;
+ * wValue = control selector << 8 | channel, wIndex = entity << 8 | iface. */
+static enum usbd_request_return_codes
+audio_class_request(usbd_device *dev, struct usb_setup_data *req,
+                    uint8_t **buf, uint16_t *len,
+                    usbd_control_complete_callback *complete)
+{
+    const uint8_t entity  = req->wIndex >> 8;
+    const uint8_t iface   = req->wIndex & 0xff;
+    const uint8_t control = req->wValue >> 8;
+    const uint8_t channel = req->wValue & 0xff;
+    uint8_t d[2];
     int16_t value;
 
     (void)dev;
@@ -406,23 +709,12 @@ audio_feature_unit_request(usbd_device *dev, struct usb_setup_data *req,
 
     if (control == UAC1_FU_MUTE_CONTROL) {
         if (req->bRequest == UAC1_SET_CUR && *len >= 1) {
-            bool requested = (*buf)[0] != 0;
-            if (device_owns_mute && requested != fu_mute) {
-                /* Keep the button's state; make the host re-read it. */
-                audio_mute_overrides++;
-                status_holdoff = STATUS_OVERRIDE_HOLDOFF_MS;
-                status_pending = true;
-                return USBD_REQ_HANDLED;
-            }
-            fu_mute = requested;
-            fu_apply();
+            fu_host_set_mute((*buf)[0] != 0);
             return USBD_REQ_HANDLED;
         }
         if (req->bRequest == UAC1_GET_CUR) {
-            reply[0] = fu_mute;
-            *buf = reply;
-            *len = 1;
-            return USBD_REQ_HANDLED;
+            d[0] = fu_mute;
+            return reply_data(buf, len, d, 1);
         }
         return USBD_REQ_NOTSUPP;
     }
@@ -433,15 +725,7 @@ audio_feature_unit_request(usbd_device *dev, struct usb_setup_data *req,
             if (*len < 2) {
                 return USBD_REQ_NOTSUPP;
             }
-            value = (int16_t)((*buf)[0] | ((*buf)[1] << 8));
-            if (value < VOLUME_MIN) {
-                value = VOLUME_MIN;
-            }
-            if (value > VOLUME_MAX) {
-                value = VOLUME_MAX;
-            }
-            fu_volume = value;
-            fu_apply();
+            fu_host_set_volume((int16_t)((*buf)[0] | ((*buf)[1] << 8)));
             return USBD_REQ_HANDLED;
         case UAC1_GET_CUR: value = fu_volume;  break;
         case UAC1_GET_MIN: value = VOLUME_MIN; break;
@@ -450,17 +734,14 @@ audio_feature_unit_request(usbd_device *dev, struct usb_setup_data *req,
         default:
             return USBD_REQ_NOTSUPP;
         }
-        reply[0] = (uint8_t)((uint16_t)value & 0xff);
-        reply[1] = (uint8_t)((uint16_t)value >> 8);
-        *buf = reply;
-        if (*len > 2) {
-            *len = 2;
-        }
-        return USBD_REQ_HANDLED;
+        put_le16(d, (uint16_t)value);
+        return reply_data(buf, len, d, 2);
     }
 
     return USBD_REQ_NOTSUPP;
 }
+
+#endif /* AUDIO_UAC2 */
 
 /* -------------------------------------------------------------------------- */
 /* DEVICE-INITIATED MUTE + STATUS INTERRUPT                                   */
@@ -476,19 +757,31 @@ void audio_device_set_mute(bool mute)
     }
     fu_mute = mute;
     fu_apply();
-    /* Coalesces: the word only says "Feature Unit changed"; the host reads
-     * the current value, so one pending notification covers any number of
+    /* Coalesces: the message only says "mute changed"; the host reads the
+     * current value, so one pending notification covers any number of
      * changes. */
     status_pending = true;
 }
 
 void audio_status_poll(usbd_device *dev)
 {
-    static const uint8_t status_word[USB_AUDIO_STATUS_WORD_SIZE]
+#ifdef AUDIO_UAC2
+    /* Interrupt data message (6.1): CUR of FU mute, master channel. */
+    static const uint8_t status_word[AUDIO_STATUS_MSG_SIZE]
+        __attribute__((aligned(4))) = {
+        UAC2_INTERRUPT_INFO_IFACE,          /* bInfo */
+        UAC2_REQ_CUR,                       /* bAttribute */
+        0x00, UAC2_FU_MUTE_CONTROL,         /* wValue: CN, CS */
+        IFACE_AUDIO_CONTROL, AUDIO_FEATURE_UNIT_ID,  /* wIndex */
+    };
+#else
+    /* Status word (UAC1 3.7.1.2): "Feature Unit changed". */
+    static const uint8_t status_word[AUDIO_STATUS_MSG_SIZE]
         __attribute__((aligned(4))) = {
         USB_AUDIO_STATUS_IRQ_PENDING | USB_AUDIO_STATUS_ORIG_AC_IF,
         AUDIO_FEATURE_UNIT_ID,
     };
+#endif
 
     if (!status_pending || !usb_configured || status_holdoff) {
         return;
@@ -520,7 +813,7 @@ void usb_register_audio_control_handlers(usbd_device *dev)
     usbd_register_control_callback(dev,
         USB_REQ_TYPE_CLASS | USB_REQ_TYPE_INTERFACE,
         USB_REQ_TYPE_TYPE | USB_REQ_TYPE_RECIPIENT,
-        audio_feature_unit_request);
+        audio_class_request);
     usbd_register_reset_callback(dev, usb_bus_reset);
 }
 
@@ -533,7 +826,11 @@ static char usb_serial[25] = "STM32 Unique ID";
 
 const char *usb_strings[] = {
     "Your Manufacturer",
+#ifdef AUDIO_UAC2
+    "STM32F411 UAC2 Microphone",
+#else
     "STM32F411 UAC1 Microphone",
+#endif
     usb_serial,
 };
 

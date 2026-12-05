@@ -5,6 +5,7 @@
 
 #include "ptt.h"
 #include "usb_descriptors.h"
+#include "trace.h"
 
 #define PTT_PORT        GPIOA
 #define PTT_PIN         GPIO0
@@ -35,8 +36,10 @@ void ptt_init(void)
     systick_counter_enable();
 
     stable_pressed = false;
+    TRACE(TR_BOOT, 0, 0);
     audio_device_set_mute(true);
 }
+
 
 void ptt_poll(void)
 {
@@ -65,7 +68,15 @@ void ptt_poll(void)
     } else {
         ptt_stats.releases++;
     }
+    TRACE(TR_PTT, stable_pressed, 0);
+    /* Edges only: between presses the mute may be changed from the call
+     * app (HID telephony), and the next press or release resyncs it. */
     audio_device_set_mute(!stable_pressed);
+}
+
+uint32_t ptt_millis(void)
+{
+    return systick_ms;
 }
 
 bool ptt_pressed(void)

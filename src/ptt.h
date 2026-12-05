@@ -24,3 +24,6 @@ void ptt_init(void);
 void ptt_poll(void);
 
 bool ptt_pressed(void);
+
+/* Milliseconds since ptt_init() (SysTick). */
+uint32_t ptt_millis(void);

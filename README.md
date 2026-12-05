@@ -1,6 +1,7 @@
 # STM32 USB Microphone
 
-A USB Audio Class 1 (UAC1) microphone built from an STM32F411CE board and an analog mic preamp.
+A USB Audio Class 2 (UAC2) microphone built from an STM32F411CE board and an analog mic preamp, with a push-to-talk button
+and an optional UAC1 build.
 Plug it into a computer and it shows up as a standard USB microphone. No drivers needed.
 
 ![Mic preamp wired to PB1 on an STM32F411CE board, connected over USB to a host PC](docs/hardware.svg)
@@ -39,7 +40,8 @@ latency target all follow from it.
 | PA11 / PA12 | USB D− / D+ | USB full-speed |
 | SWDIO / SWCLK / GND | ST-Link | Flashing and debugging |
 | PC13 | On-board LED (active low) | Flickers while streaming: on while each packet is queued |
-| PA0 / PA1 | (optional) scope | Debug toggles: USB SOF / IN-complete |
+| PA0 | KEY button, or any button to GND | Push-to-talk (`PTT_BUTTON=1`, default): low (pressed) = unmuted, high = muted. Internal pull-up enabled |
+| PA2 / PA1 | (optional) scope | Debug toggles: USB SOF / IN-complete |
 
 **Preamp:** a bare electret capsule gives millivolts, far too little for the ADC, so use a mic module with a gain stage.
 A **MAX9814** module (with automatic gain control, output centred around 1.25 V) works well. A MAX4466 also works.
@@ -97,7 +99,7 @@ openocd -f interface/stlink.cfg -f target/stm32f4x.cfg \
         -c "program microphone.elf verify reset exit"
 ```
 
-The board should then show up as **"STM32F411 UAC1 Microphone"** (USB ID `1209:0002`).
+The board should then show up as **"STM32F411 UAC2 Microphone"** (or "UAC1 Microphone" with `UAC_VERSION=1`; USB ID `1209:0002`).
 
 ## Testing
 
@@ -151,14 +153,44 @@ Hosts choose their own default level when the device first appears (Linux's ALSA
 so check the slider if a recording sounds too loud or noisy. On Linux, `alsactl store` keeps the level across replugs.
 If the analog signal itself is too weak or too strong, adjust `ADC_TO_PCM_GAIN` in `src/audio_adc.c`.
 
+## Push-to-talk
+
+With `PTT_BUTTON=1` (the default) a button on **PA0** (the board's KEY button, or any switch that pulls PA0 to GND) drives
+the Mute control: held = unmuted, released = muted.
+The device starts muted. Each change is reported to the host on an AudioControl **interrupt endpoint** (EP 0x82),
+so the OS mute state follows the button without polling, and apps watching it (or a bridge to an app such as Mumble) can react.
+
+While PTT is enabled the button owns mute: if the host or a user tries to mute or unmute the device in a way that disagrees
+with the button, the device accepts the request, keeps its own state, and tells the host to read it again
+(after ~20 ms, because Linux caches the value it wrote only after the request completes). Build with `PTT_BUTTON=0`
+for an always-live microphone.
+
+## USB Audio Class 1 or 2
+
+```sh
+make -C src clean && make -C src UAC_VERSION=1
+```
+
+The default is UAC2. `UAC_VERSION=1` builds a USB Audio Class 1.0 device instead (same audio, same controls).
+The difference that matters is mute tracking:
+
+| Host | UAC1 | UAC2 |
+|---|---|---|
+| Linux | Mute follows the button | Mute follows the button |
+| Windows | Audio is muted, but the mute icon does not follow the button (the UAC1 driver ignores the interrupt endpoint) | Mute icon follows the button |
+
+The two builds use different `bcdDevice` values (1.04 / 2.04) and product names, so Windows does not reuse cached descriptors.
+
 ## Source layout
 
 | File | Contents |
 |---|---|
 | `src/main.c` | Clocks, GPIO, USB init, main loop |
 | `src/audio_adc.c` | TIM2 / ADC1 / DMA capture, FIR decimator, sample FIFO |
-| `src/usb_descriptors.c` | UAC1 descriptors, streaming callbacks, packet sizing |
-| `src/usb_audio_uac1.h` | UAC1 constants and audio format parameters |
+| `src/usb_descriptors.c` | UAC1 / UAC2 descriptors and class requests, status interrupt, streaming callbacks, packet sizing |
+| `src/usb_audio_uac1.h` | UAC1 constants, plus entity IDs and audio format parameters shared by both builds |
+| `src/usb_audio_uac2.h` | UAC2 constants (`UAC_VERSION=2`) |
+| `src/ptt.c` | KEY button push-to-talk: debounce and device-side mute |
 | `src/audio_ep_next_frame.h` | Schedules isochronous IN packets for the correct odd/even frame |
 
 ### Note on libopencm3's endpoint FIFO size

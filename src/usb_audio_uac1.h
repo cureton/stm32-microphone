@@ -79,6 +79,15 @@
 #define USB_AUDIO_FU_MUTE                 (1 << 0)
 #define USB_AUDIO_FU_VOLUME               (1 << 1)
 
+/* -------------------------------------------------------------------------- */
+/* Status interrupt word (UAC1 3.7.1.2, Table 3-1)                            */
+/* -------------------------------------------------------------------------- */
+/* Sent on the AudioControl interrupt endpoint: { bStatusType, bOriginator }. */
+#define USB_AUDIO_STATUS_WORD_SIZE        2
+#define USB_AUDIO_STATUS_IRQ_PENDING      (1 << 7)
+#define USB_AUDIO_STATUS_MEM_CHANGED      (1 << 6)
+#define USB_AUDIO_STATUS_ORIG_AC_IF       0x00  /* originator: AC interface */
+
 /* Endpoint-specific subtype */
 #define USB_AUDIO_SUBTYPE_EP_UNDEFINED    0x00
 #define USB_AUDIO_SUBTYPE_EP_GENERAL      0x01
